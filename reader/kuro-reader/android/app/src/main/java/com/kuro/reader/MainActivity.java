@@ -13,6 +13,8 @@ import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.getcapacitor.BridgeActivity;
 
+import com.kuro.reader.tts.KuroTextToSpeechPlugin;
+
 public class MainActivity extends BridgeActivity {
     /** Chromium 浮动选择工具栏在 onActionModeStarted 之后才异步填充菜单项，延后再过滤一次 */
     private static final long MENU_POPULATE_DELAY_MS = 100;
@@ -24,6 +26,8 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(GenerationKeepAlivePlugin.class);
         registerPlugin(TtsPlaybackKeepAlivePlugin.class);
         registerPlugin(WidgetBridgePlugin.class);
+        // 系统语音引擎 vendored 插件（社区版 onStop 缺失 + stop 丢弃在途 call 的挂死根治）
+        registerPlugin(KuroTextToSpeechPlugin.class);
         super.onCreate(savedInstanceState);
         // 沉浸阅读：JS 侧（StatusBar.hide）隐藏状态栏后，顶部下滑只临时呼出（浮层展示、自动收回，不挤压布局）
         WindowInsetsControllerCompat insetsController =

@@ -1,20 +1,24 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { NativeTtsEngine } from './nativeTtsEngine';
-import { TtsUnavailableError } from './types';
+import { TtsCancelledError, TtsUnavailableError } from './types';
 
-// ── 插件 mock：与 Capacitor 代理同构（任何属性访问都返回"桥接包装函数"）──
+// ── @capacitor/core mock：registerPlugin 返回与 Capacitor 代理同构的插件对象
+//    （任何属性访问都返回"桥接包装函数"）──
 const pluginState = vi.hoisted(() => ({
   speakImpl: null as ((options: { text: string }) => Promise<void>) | null,
   speakCalls: 0,
   stopCalls: 0,
+  registeredNames: [] as string[],
+  registerPluginFn: null as ((name: string) => unknown) | null,
 }));
 
-vi.mock('@capacitor-community/text-to-speech', () => ({
-  TextToSpeech: new Proxy(
+vi.mock('@capacitor/core', () => {
+  const proxy = new Proxy(
     {},
     {
-      get: (_target, prop) => {
+      get: (_target: Record<string, unknown>, prop: string | symbol) => {
+        if (prop === 'isNativePlatform') return () => true;
         // then 包装永不回调任何 callback——与真实 Capacitor 代理行为一致：
         // 一旦被当 thenable 采纳，Promise 链将永久挂死（回归用例见下）
         if (prop === 'then') {
@@ -30,17 +34,29 @@ vi.mock('@capacitor-community/text-to-speech', () => ({
             return Promise.resolve();
           }
           // 与真机一致：插件未实现的方法在代理上照样可访问、调用即 reject
-          // （属性访问永远不会得到 undefined，运行时探测能力不可行）
-          return Promise.reject(new Error(`"TextToSpeech.${String(prop)}()" is not implemented on android`));
+          return Promise.reject(new Error(`"KuroTextToSpeech.${String(prop)}()" is not implemented on android`));
         };
       },
     }
-  ),
-}));
+  );
+  return {
+    Capacitor: { isNativePlatform: () => true },
+    registerPlugin: (name: string) => {
+      pluginState.registeredNames.push(name);
+      return proxy;
+    },
+  };
+});
 
 function unavailableRejection(): Error {
   const error = new Error('Not yet initialized or not available on this device.') as Error & { code: string };
   error.code = 'UNAVAILABLE';
+  return error;
+}
+
+function stoppedRejection(): Error {
+  const error = new Error('utterance stopped') as Error & { code: string };
+  error.code = 'CANCELLED';
   return error;
 }
 
@@ -50,6 +66,16 @@ describe('NativeTtsEngine（系统语音引擎）', () => {
     pluginState.speakImpl = null;
     pluginState.speakCalls = 0;
     pluginState.stopCalls = 0;
+    pluginState.registeredNames = [];
+  });
+
+  it('插件 wrapper 经 @capacitor/core registerPlugin 注册，注册名恰为 KuroTextToSpeech（防退化回社区包同名双注册）', async () => {
+    vi.useFakeTimers();
+    pluginState.speakImpl = async () => undefined;
+    const engine = new NativeTtsEngine();
+    engine.speak('你好。', { rate: 1, lang: 'zh-CN' }, { onDone: vi.fn(), onError: vi.fn() });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(pluginState.registeredNames).toEqual(['KuroTextToSpeech']);
   });
 
   it('Capacitor 代理经 Promise 链流转不挂死：speak 正常到达桥接并完成', async () => {
@@ -127,6 +153,23 @@ describe('NativeTtsEngine（系统语音引擎）', () => {
 
     expect(attempts).toBe(1);
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: '引擎崩溃' }));
+  });
+
+  it('utterance 被 stop 中断（vendored 插件 onStop 映射的 CANCELLED 拒绝）：归一为 TtsCancelledError 不弹错', async () => {
+    vi.useFakeTimers();
+    pluginState.speakImpl = async () => {
+      throw stoppedRejection();
+    };
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const engine = new NativeTtsEngine();
+
+    engine.speak('你好。', { rate: 1, lang: 'zh-CN' }, { onDone, onError });
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(TtsCancelledError);
+    expect(onDone).not.toHaveBeenCalled();
   });
 
   it('宽限期间 cancel：不再回调任何 handler', async () => {
@@ -216,5 +259,58 @@ describe('NativeTtsEngine（系统语音引擎）', () => {
     await speakAndWait('“对话句。”', 1.2);
 
     expect(seen.map((o) => o.pitch)).toEqual([1, 1.2]);
+  });
+
+  it('播报级看门狗：plugin.speak 永不决议（桥/系统 TTS 丢失终态）→ 估算上限内补发终态', async () => {
+    vi.useFakeTimers();
+    // 永不决议：旧实现 await plugin.speak 永挂，编排器收不到任何终态
+    pluginState.speakImpl = () => new Promise<void>(() => undefined);
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const onStart = vi.fn();
+    const engine = new NativeTtsEngine();
+
+    engine.speak('你好。', { rate: 1, lang: 'zh-CN' }, { onDone, onError, onStart });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onStart).toHaveBeenCalledTimes(1); // eager onStart 已解除编排器 8s 看门狗
+
+    // 窗口 = max(宽限 5s + 8s, 块长估算 2×(3字/4字每秒)=1.5s) = 13s：差 1ms 不触发
+    await vi.advanceTimersByTimeAsync(12999);
+    expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0].message).toContain('系统语音');
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it('播报级看门狗：长块按块长/语速×2 估算窗口（200 字 1x ≈ 100s）', async () => {
+    vi.useFakeTimers();
+    pluginState.speakImpl = () => new Promise<void>(() => undefined);
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const engine = new NativeTtsEngine();
+
+    engine.speak('字'.repeat(200), { rate: 1, lang: 'zh-CN' }, { onDone, onError });
+    // 窗口 = max(13s, 200/4×2×1000ms=100s) = 100s：99.999s 不触发，到点触发
+    await vi.advanceTimersByTimeAsync(99999);
+    expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it('播报级看门狗随 cancel 令牌失效：被取消的会话不补发终态', async () => {
+    vi.useFakeTimers();
+    pluginState.speakImpl = () => new Promise<void>(() => undefined);
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const engine = new NativeTtsEngine();
+
+    engine.speak('你好。', { rate: 1, lang: 'zh-CN' }, { onDone, onError });
+    await vi.advanceTimersByTimeAsync(0);
+    engine.cancel();
+    await vi.advanceTimersByTimeAsync(20000);
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
   });
 });

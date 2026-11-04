@@ -170,6 +170,25 @@ describe('syncTtsPlaybackNotification', () => {
     expect(removeDeliveredMock).toHaveBeenCalledTimes(1);
     expect(startMock).toHaveBeenCalledTimes(2);
   });
+
+  it('单操作 10s 超时兜底：桥调用丢失（PluginCall 永不 settle）不把通知链永久堵死', async () => {
+    vi.useFakeTimers();
+    try {
+      // start 永不决议（桥异常丢失在途 call 的极端态）：不先 await（它要等超时才放行）
+      startMock.mockImplementationOnce(() => new Promise(() => undefined));
+      const first = syncTtsPlaybackNotification({ active: true, bookTitle: '三体', chapterTitle: '科学边界', paused: false });
+      await vi.advanceTimersByTimeAsync(10000);
+      await first; // 超时放行（旧实现：整个队列永久堵死，这里永远 pending）
+
+      // 队列已恢复：后续状态变化正常落地（update 走默认 mock，立即决议）
+      await syncTtsPlaybackNotification({ active: true, bookTitle: '三体', chapterTitle: '台球', paused: true });
+      expect(startMock).toHaveBeenCalledTimes(1);
+      expect(updateMock).toHaveBeenCalledTimes(1);
+      expect(updateMock.mock.calls[0][0].body).toBe('已暂停 · 台球');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('requestTtsPlaybackNotificationPermission', () => {

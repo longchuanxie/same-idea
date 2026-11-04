@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { annotateProsody, DRAMATIC_PAUSE_MS } from './prosody';
+import {
+  annotateProsody,
+  CLAUSE_PAUSE_MS,
+  DRAMATIC_PAUSE_MS,
+  PARAGRAPH_PAUSE_MS,
+  resolvePauseAfterMs,
+  SENTENCE_PAUSE_MS,
+} from './prosody';
 
 const annotate = (...texts: string[]) => annotateProsody(texts.map((text) => ({ text })));
 
@@ -61,17 +68,74 @@ describe('annotateProsody 戏剧停顿', () => {
     expect(dash.pauseAfterMs).toBe(DRAMATIC_PAUSE_MS);
   });
 
-  it('普通句尾与块内省略号不标记', () => {
+  it('普通句尾取句读档，块内省略号不抬档', () => {
     const [plain] = annotate('他走了出去。');
-    expect(plain.pauseAfterMs).toBe(0);
-    // 省略号在块中而非块尾：块按句末标点切分时省略号句会独立成块，
-    // 但直角拼接的中间省略号不应触发（只有块尾特征才停顿）
+    expect(plain.pauseAfterMs).toBe(SENTENCE_PAUSE_MS);
+    // 省略号在块中而非块尾：不抬到戏剧档（句末句号仍按句读档）
     const [mid] = annotate('等等…他来了。');
-    expect(mid.pauseAfterMs).toBe(0);
+    expect(mid.pauseAfterMs).toBe(SENTENCE_PAUSE_MS);
+    // 无标点尾：0 档（立即推进）
+    const [bare] = annotate('没有任何标点尾巴');
+    expect(bare.pauseAfterMs).toBe(0);
   });
 
   it('块尾空白不干扰特征识别', () => {
     const [padded] = annotate('他欲言又止……  ');
     expect(padded.pauseAfterMs).toBe(DRAMATIC_PAUSE_MS);
+  });
+
+  it('annotateProsody 走停顿阶梯（段末块带段间档）', () => {
+    const [paragraph] = annotate('他走了。\n\n');
+    expect(paragraph.pauseAfterMs).toBe(PARAGRAPH_PAUSE_MS);
+  });
+});
+
+describe('resolvePauseAfterMs 停顿阶梯', () => {
+  it('段末（尾随换行）取段间档', () => {
+    expect(resolvePauseAfterMs('他走了出去。\n\n')).toBe(PARAGRAPH_PAUSE_MS);
+    expect(resolvePauseAfterMs('他说：\n')).toBe(PARAGRAPH_PAUSE_MS);
+  });
+
+  it('省略号/破折号取戏剧档', () => {
+    expect(resolvePauseAfterMs('他欲言又止……')).toBe(DRAMATIC_PAUSE_MS);
+    expect(resolvePauseAfterMs('他停住了——')).toBe(DRAMATIC_PAUSE_MS);
+    expect(resolvePauseAfterMs('What...')).toBe(DRAMATIC_PAUSE_MS);
+  });
+
+  it('句末标点取句读档', () => {
+    expect(resolvePauseAfterMs('他走了出去。')).toBe(SENTENCE_PAUSE_MS);
+    expect(resolvePauseAfterMs('真的吗？')).toBe(SENTENCE_PAUSE_MS);
+    expect(resolvePauseAfterMs('Really? ')).toBe(SENTENCE_PAUSE_MS);
+    expect(resolvePauseAfterMs('It is done.')).toBe(SENTENCE_PAUSE_MS);
+  });
+
+  it('软边界收口取子句档', () => {
+    expect(resolvePauseAfterMs('念到一半，')).toBe(CLAUSE_PAUSE_MS);
+    expect(resolvePauseAfterMs('他说完：')).toBe(CLAUSE_PAUSE_MS);
+  });
+
+  it('无标点尾取 0 档', () => {
+    expect(resolvePauseAfterMs('没有任何标点')).toBe(0);
+  });
+
+  it('优先级取 max：段末叠加标点档不丢高档', () => {
+    expect(resolvePauseAfterMs('他欲言又止……\n\n')).toBe(DRAMATIC_PAUSE_MS); // max(450, 600)
+    expect(resolvePauseAfterMs('他走了。\n\n')).toBe(PARAGRAPH_PAUSE_MS);     // max(450, 300)
+    expect(resolvePauseAfterMs('念到一半，\n')).toBe(PARAGRAPH_PAUSE_MS);    // max(450, 120)
+  });
+
+  it('尾随闭引号吸收后判档（句末标点在引号内）', () => {
+    expect(resolvePauseAfterMs('“我走了。”')).toBe(SENTENCE_PAUSE_MS);
+    expect(resolvePauseAfterMs('“我走了。”  ')).toBe(SENTENCE_PAUSE_MS);
+  });
+
+  it('paragraphEnd 显式传入：被剥离尾随换行的段末块仍取段间档', () => {
+    expect(resolvePauseAfterMs('“我走了。”', true)).toBe(PARAGRAPH_PAUSE_MS);
+    expect(resolvePauseAfterMs('他说完。', true)).toBe(PARAGRAPH_PAUSE_MS);
+  });
+
+  it('空文本取 0 档（显式段末取段间档）', () => {
+    expect(resolvePauseAfterMs('')).toBe(0);
+    expect(resolvePauseAfterMs('', true)).toBe(PARAGRAPH_PAUSE_MS);
   });
 });

@@ -1,7 +1,7 @@
 import { NativeTtsEngine, isNativeTtsAvailable } from './nativeTtsEngine';
-import { PiperEngine } from './piperEngine';
+import { PiperEngine, isPiperDownloading, resetPiperEngineState } from './piperEngine';
 import { ServerTtsEngine } from './serverTtsEngine';
-import { SupertonicEngine } from './supertonicEngine';
+import { SupertonicEngine, isSupertonicDownloading, resetSupertonicEngineState } from './supertonicEngine';
 import type { TtsEngine, TtsEngineSetting } from './types';
 import { WebSpeechEngine, isWebSpeechSupported } from './webSpeechEngine';
 
@@ -52,6 +52,23 @@ function getAutoEngine(): TtsEngine {
   return getPiperEngine();
 }
 
+/** 重置全部引擎单例与引擎模块级缓存（pipePromise/sessionPromise 等）。
+ *  供编排器在「无 phase + 连续多次 poke 无推进」的分级升级时解堵死队列：
+ *  切走再切回拿到同一个死单例的问题随之消失。phase 豁免由调用方保证——
+ *  进行中的下载/管线构建不会被此路径误杀。 */
+export function resetTtsEngineSingletons(): void {
+  systemEngine?.dispose();
+  nativeEngine?.dispose();
+  piperEngine?.dispose();
+  supertonicEngine?.dispose();
+  systemEngine = null;
+  nativeEngine = null;
+  piperEngine = null;
+  supertonicEngine = null;
+  resetPiperEngineState();
+  resetSupertonicEngineState();
+}
+
 /**
  * 解析可用的 TTS 引擎。
  * 不可用的设置(空服务地址、Web 端选系统语音引擎等)静默降级到 auto 语义;
@@ -65,10 +82,13 @@ export function resolveEngine(config: TtsEngineConfig): TtsEngine {
     case 'native':
       return isNativeTtsAvailable() ? getNativeEngine() : getAutoEngine();
     case 'neural':
-      return getPiperEngine();
+      // 模型未就绪且下载进行中（首次启用经确认框直启）：临时走 auto 链引擎朗读，
+      // 下载完成后编排器 refreshEngine() 热切回真引擎——兑现确认框的系统语音承诺
+      return isPiperDownloading() ? getAutoEngine() : getPiperEngine();
     case 'supertonic':
-      // 试验档：不进 auto 链，显式选择才用（模型 262MB，首次启用前由调用方确认）
-      return getSupertonicEngine();
+      // 试验档：不进 auto 链，显式选择才用（模型 262MB，首次启用前由调用方确认）；
+      // 下载/构建期间同构走临时引擎
+      return isSupertonicDownloading() ? getAutoEngine() : getSupertonicEngine();
     case 'server': {
       const server = new ServerTtsEngine({
         url: config.serverUrl,

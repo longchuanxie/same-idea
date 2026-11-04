@@ -1,6 +1,24 @@
 export type TtsEngineId = 'system' | 'native' | 'neural' | 'server' | 'supertonic';
 export type TtsEngineSetting = 'auto' | TtsEngineId;
 
+/**
+ * 引擎能力表：对话语调（pitch）与停顿节奏提示（prosodySpeedHint）的支持边界。
+ * 纯数据锚点（调度层降级显式化 + 文档锚），无行为消费方：
+ * - pitch：仅 system（webSpeechEngine 传 utterance.pitch）与 native（Android TTS 引擎
+ *   pitch 参数）支持；neural/server/supertonic 的 speak 入参无音调通道，忽略。
+ * - prosodySpeedHint：neural（piper）按文本内标点自然产出停顿，调度层的块间停顿档
+ *   可作为提示叠加；server 视模型能力、supertonic v1 模型不支持中文（无中文韵律），
+ *   均不承诺。
+ * 不支持项照现状静默忽略（能力表使降级显式，供后续对话 speed 微差等增强消费）。
+ */
+export const TTS_ENGINE_CAPS: Record<TtsEngineId, { pitch: boolean; prosodySpeedHint: boolean }> = {
+  system: { pitch: true, prosodySpeedHint: false },
+  native: { pitch: true, prosodySpeedHint: false },
+  neural: { pitch: false, prosodySpeedHint: true },
+  server: { pitch: false, prosodySpeedHint: false },
+  supertonic: { pitch: false, prosodySpeedHint: false },
+};
+
 export interface TtsSpeakContext {
   /** 倍速:1 / 1.25 / 1.5 / 2 */
   rate: number;
@@ -56,6 +74,12 @@ export interface TtsEngine {
    * 语义：尽力而为——失败静默，speak 消费时按原路径重新合成/报错。
    */
   prepare?(text: string, ctx: TtsSpeakContext): void;
+  /**
+   * 播放中的直播放变速（可选）：合成结果与倍速无关的引擎（piper）实现——
+   * 返回 true 表示已生效（当前块零重推理）；不支持或无播放对象时返回 false，
+   * 编排器退回「取消当前块 + 新倍速重播」路径（speed 合成期生效的引擎不实现）。
+   */
+  setRate?(rate: number): boolean;
   pause(): void;
   resume(): void;
   cancel(): void;

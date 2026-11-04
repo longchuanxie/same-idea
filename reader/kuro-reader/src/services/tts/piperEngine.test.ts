@@ -4,14 +4,34 @@ const createMock = vi.fn((..._args: unknown[]): unknown => undefined)
 const storedMock = vi.fn(async (): Promise<string[]> => [])
 const capacitorHttpGet = vi.fn()
 const predictMock = vi.fn(async (text: string) => new Blob([`wav:${text}`]))
+const fileTransferDownload = vi.fn()
 
 vi.mock('@mintplex-labs/piper-tts-web', () => ({
   TtsSession: { create: (...args: unknown[]) => createMock(...args) },
   stored: () => storedMock(),
 }))
 
+const nativeState = vi.hoisted(() => ({ native: false }))
+
 vi.mock('@capacitor/core', () => ({
   CapacitorHttp: { get: (...args: unknown[]) => capacitorHttpGet(...args) },
+  Capacitor: {
+    isNativePlatform: () => nativeState.native,
+    convertFileSrc: (uri: string) => `capacitor-local://${uri}`,
+  },
+}))
+
+vi.mock('@capacitor/file-transfer', () => ({
+  FileTransfer: { downloadFile: (...args: unknown[]) => fileTransferDownload(...args) },
+}))
+
+vi.mock('@capacitor/filesystem', () => ({
+  Filesystem: {
+    getUri: async ({ path }: { path: string }) => ({ uri: `file:///cache/${path}` }),
+    writeFile: async () => undefined,
+    deleteFile: async () => undefined,
+  },
+  Directory: { Cache: 'Cache' },
 }))
 
 // ===== 假 OPFS：jsdom 无 OPFS，记录写入文件的真实内容字节 =====
@@ -136,6 +156,9 @@ describe('preloadPiperModel', () => {
     storedMock.mockResolvedValue([])
     capacitorHttpGet.mockReset()
     createMock.mockResolvedValue(undefined)
+    fileTransferDownload.mockReset()
+    fileTransferDownload.mockResolvedValue(undefined)
+    nativeState.native = false
     installFakeOpfs()
   })
 
@@ -362,6 +385,106 @@ describe('preloadPiperModel', () => {
     await expect(mod.preloadPiperModel()).rejects.toThrow()
     expect(opfsFiles.size).toBe(0)
   })
+
+  it('流式读取停滞 30s 判死源：转原生通道完成，不再永久挂死 activeDownload', async () => {
+    vi.useFakeTimers()
+    try {
+      // 流建立成功但 read() 永不 yield（TCP 半开/镜像停滞——旧实现进入流式读取后
+      // 完全不限时，ensureModelReady 会把首个 predictWav 永久挂死在队头）
+      const stalledResponse = {
+        ok: true,
+        headers: { get: () => null },
+        body: { getReader: () => ({ read: () => new Promise(() => undefined) }) },
+      }
+      capacitorHttpGet.mockResolvedValue({ data: new ArrayBuffer(10) })
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).startsWith('https://huggingface.co/')) return stalledResponse as unknown as Response
+        throw new TypeError('fetch failed')
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const mod = await loadEngine()
+      const done = mod.preloadPiperModel()
+      // 30s 不活动窗口（模型文件的 HF 源两次 read 停滞）后原生通道接管完成
+      await vi.advanceTimersByTimeAsync(61000)
+      await done
+      expect(opfsFiles.size).toBe(2)
+      // 原生通道兜底被触达
+      expect(capacitorHttpGet).toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('原生平台：63MB 模型文件走 FileTransfer 原生直写（CapacitorHttp 不再收到 .onnx 请求）', async () => {
+    nativeState.native = true
+    const configRaw = new TextEncoder().encode('{"audio":{"sample_rate":22050}}')
+    const modelRaw = new Uint8Array([0x08, 0x07, 0x12, 0xab, 0x00, 0xff, 0x9c])
+    // 小配置（.onnx.json ~5KB）保留 CapacitorHttp（base64 形态）
+    capacitorHttpGet.mockImplementation(async () => ({ data: btoa(String.fromCharCode(...configRaw)) }))
+    // WebView fetch 全灭（CORS）→ 两文件都落原生通道
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.startsWith('capacitor-local://')) {
+        // convertFileSrc 读回：返回模型真二进制
+        return { ok: true, blob: async () => new Blob([modelRaw]) } as unknown as Response
+      }
+      throw new TypeError('Failed to fetch')
+    }))
+    const mod = await loadEngine()
+    await mod.preloadPiperModel()
+
+    // .onnx 请求不再上桥（CapacitorHttp arraybuffer 过桥 28MB+ 挂死判例）
+    const httpUrls = capacitorHttpGet.mock.calls.map((call) => String((call[0] as { url: string }).url))
+    expect(httpUrls).toHaveLength(1)
+    expect(httpUrls[0]).toContain('.onnx.json')
+    // FileTransfer 收到的是模型 URL（.onnx）
+    expect(fileTransferDownload).toHaveBeenCalledTimes(1)
+    const transferUrl = String((fileTransferDownload.mock.calls[0][0] as { url: string }).url)
+    expect(transferUrl).toContain('.onnx')
+    expect(transferUrl).not.toContain('.json')
+    // 读回产物为真二进制落盘
+    expect([...opfsFiles.get('zh_CN-huayan-medium.onnx')!]).toEqual([...modelRaw])
+    expect(opfsFiles.get('zh_CN-huayan-medium.onnx.json')![0]).toBe(0x7b)
+  })
+
+  it('会话构建期广播不确定态（-2），结束后回空闲（合法长静默可见）', async () => {
+    storedMock.mockResolvedValue(['zh_CN-huayan-medium'])
+    seedHealthyPiperFiles()
+    let releaseSession!: () => void
+    const gate = new Promise<void>((resolve) => { releaseSession = resolve })
+    createMock.mockImplementationOnce(() => gate)
+    vi.stubGlobal('fetch', vi.fn())
+    const mod = await loadEngine()
+    const seen: number[] = []
+    const unsubscribe = mod.subscribePiperDownloadProgress((percent) => seen.push(percent))
+    const done = mod.preloadPiperModel()
+    await vi.waitFor(() => expect(seen).toContain(mod.PROGRESS_INDETERMINATE))
+    releaseSession()
+    await done
+    unsubscribe()
+    expect(seen[seen.length - 1]).toBe(-1)
+  })
+
+  it('会话构建 600s 上限：超时 reject 且 sessionPromise 重置可重试', async () => {
+    vi.useFakeTimers()
+    try {
+      storedMock.mockResolvedValue(['zh_CN-huayan-medium'])
+      seedHealthyPiperFiles()
+      vi.stubGlobal('fetch', vi.fn())
+      // 首次构建永不决议（OPFS 载入挂死）→ 600s 兜底 reject；重试成功
+      createMock.mockImplementationOnce(() => new Promise(() => undefined))
+      const mod = await loadEngine()
+      const first = mod.preloadPiperModel()
+      const expectation = expect(first).rejects.toThrow('会话构建超时')
+      await vi.advanceTimersByTimeAsync(600000)
+      await expectation
+      createMock.mockResolvedValueOnce(undefined)
+      await expect(mod.preloadPiperModel()).resolves.toBeUndefined()
+      expect(createMock).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('normalizePiperDownloadPercent', () => {
@@ -405,6 +528,8 @@ describe('PiperEngine', () => {
     predictMock.mockImplementation(async (text: string) => new Blob([`wav:${text}`]))
     createMock.mockReset()
     createMock.mockResolvedValue({ predict: predictMock })
+    fileTransferDownload.mockReset()
+    nativeState.native = false
     FakeAudio.instances = []
     vi.stubGlobal('Audio', FakeAudio)
     installFakeOpfs()
@@ -467,5 +592,46 @@ describe('PiperEngine', () => {
     await vi.waitFor(() => expect(FakeAudio.instances).toHaveLength(1))
     await vi.waitFor(() => expect(predictMock).toHaveBeenCalledTimes(2))
     expect(maxRunning).toBe(1)
+  })
+
+  it('在途推理合并：poke 重排同文本 speak 不再堆积重复 predict（底层调用数不增）', async () => {
+    const { PiperEngine } = await loadEngine()
+    // 慢推理：第一次 speak 仍在合成中，poke 重排的第二次 speak 同文本到达
+    predictMock.mockImplementation(async (text: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      return new Blob([`wav:${text}`])
+    })
+    const engine = new PiperEngine()
+    const handlers = () => ({ onDone: vi.fn(), onError: vi.fn() })
+
+    engine.speak('第一句。', { rate: 1, lang: 'zh-CN' }, handlers())
+    engine.speak('第一句。', { rate: 1, lang: 'zh-CN' }, handlers())
+
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    // 同文本在途请求合并：底层只推理一次，两次 speak 共享同一产物
+    expect(predictMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('setRate 直播放变速：合成与倍速无关，播放中切倍速零重推理', async () => {
+    const { PiperEngine } = await loadEngine()
+    const engine = new PiperEngine()
+
+    // 合成完成前（无播放对象）：不可直播放变速
+    let releasePredict!: (blob: Blob) => void
+    predictMock.mockImplementationOnce(() => new Promise<Blob>((resolve) => { releasePredict = resolve }))
+    const speakHandlers = { onDone: vi.fn(), onError: vi.fn() }
+    engine.speak('第一句。', { rate: 1, lang: 'zh-CN' }, speakHandlers)
+    await vi.waitFor(() => expect(predictMock).toHaveBeenCalledTimes(1))
+    expect(engine.setRate(2)).toBe(false)
+
+    releasePredict(new Blob(['wav']))
+    await vi.waitFor(() => expect(FakeAudio.instances).toHaveLength(1))
+    // 播放中：直播放变速生效，不重推理
+    expect(engine.setRate(2)).toBe(true)
+    expect(FakeAudio.instances[0].playbackRate).toBe(2)
+    expect(predictMock).toHaveBeenCalledTimes(1)
+
+    FakeAudio.instances[0].onended?.()
+    expect(speakHandlers.onDone).toHaveBeenCalledTimes(1)
   })
 })

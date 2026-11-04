@@ -9,6 +9,8 @@ interface SpeechBadgeProps {
   engineLabel?: string;
   /** 正在合成音频(神经网络/服务端引擎合成耗时可见) */
   synthesizing?: boolean;
+  /** 引擎下载/初始化进度（-2 = 不确定态、0-99 = 百分比、null = 无）：替代盲转圈 */
+  downloadPercent?: number | null;
   onCycleRate: () => void;
   onPauseResume: () => void;
   onStop: () => void;
@@ -20,6 +22,7 @@ export const SpeechBadge: React.FC<SpeechBadgeProps> = ({
   paused,
   engineLabel,
   synthesizing = false,
+  downloadPercent = null,
   onCycleRate,
   onPauseResume,
   onStop,
@@ -31,6 +34,18 @@ export const SpeechBadge: React.FC<SpeechBadgeProps> = ({
       {synthesizing && (
         <span className="material-symbols-outlined text-icon-sm text-on-primary animate-spin" aria-label={t('合成中')}>
           progress_activity
+        </span>
+      )}
+      {downloadPercent != null && (
+        <span
+          className="font-label text-label-sm text-on-primary/90 tabular-nums flex items-center gap-0.5"
+          aria-label={downloadPercent >= 0 ? t('下载中 {{downloadPercent}}%', { downloadPercent: downloadPercent }) : t('下载中')}
+        >
+          {downloadPercent < 0 ? (
+            <span className="material-symbols-outlined text-icon-sm animate-spin">progress_activity</span>
+          ) : (
+            `${downloadPercent}%`
+          )}
         </span>
       )}
       <button

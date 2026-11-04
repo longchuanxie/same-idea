@@ -1,4 +1,5 @@
 import { playBlob, type BlobPlaybackControls } from './blobPlayback';
+import { withTimeoutMs } from './timeout';
 import type { TtsEngine, TtsSpeakContext, TtsSpeakHandlers } from './types';
 
 /**
@@ -53,6 +54,36 @@ export const SUPERTONIC_PROGRESS_INITIALIZING = -2;
 /** 下载完成（文件全部就绪）的进度值——100 只在管线真正可合成时发出 */
 const PROGRESS_FILES_COMPLETE = 99;
 
+/** wasm 推理 proxy 模式：ONNX 自建 Worker 跑推理（Capacitor WebView 无 COOP/COEP，
+ *  单线程 WASM 默认在主线程推理，RTF≈1 的 200 字块独占主线程 30-60s 整页冻结）。
+ *  proxy 加载失败（blob worker CSP/wasm MIME 等环境差异）时回退主线程并广播告知 */
+let wasmProxyActive = false;
+let wasmProxySettled = false;
+const wasmFallbackListeners = new Set<() => void>();
+
+/** 当前推理是否已确认跑在 Worker（proxy）线程 */
+export function isSupertonicWasmProxyActive(): boolean {
+  return wasmProxyActive;
+}
+
+/** 订阅「proxy 失败回退主线程」一次性事件（UI 明示用；回调触发后自动退订） */
+export function subscribeSupertonicWasmFallback(listener: () => void): () => void {
+  if (wasmProxySettled && !wasmProxyActive) {
+    listener();
+    return () => undefined;
+  }
+  wasmFallbackListeners.add(listener);
+  return () => {
+    wasmFallbackListeners.delete(listener);
+  };
+}
+
+function emitWasmFallback(): void {
+  wasmProxySettled = true;
+  wasmFallbackListeners.forEach((listener) => listener());
+  wasmFallbackListeners.clear();
+}
+
 type TtsPipeline = {
   (text: string, options: {
     speaker_embeddings: string;
@@ -84,6 +115,10 @@ function emitProgress(percent: number, detail?: { done: number; total: number })
 
 /** 单文件原生下载超时：大文件按 0.5MB/s 下限放宽（镜像实测 3-4MB/s） */
 const MODEL_FILE_DOWNLOAD_TIMEOUT_MS = 600000;
+/** mirror revision API 超时：停滞（弱网/TCP 半开）时按超时报错，pipePromise 可重试 */
+const REVISION_FETCH_TIMEOUT_MS = 12000;
+/** 管线构建上限：262MB WASM session 合法耗时数分钟，但不得静默永挂 */
+const PIPELINE_BUILD_TIMEOUT_MS = 600000;
 
 /**
  * 原生栈下载（无 Origin/CORS 概念，绕过 mirror 对浏览器 Origin 的 403 防盗链）。
@@ -136,7 +171,13 @@ async function resolveModelBase(isNative: boolean): Promise<{ base: string; sha:
   if (!isNative) return { base: `${FALLBACK_HOST}/${MODEL_ID}/resolve/main/`, sha: null };
   let sha = localStorage.getItem(SHA_STORAGE_KEY);
   if (!sha) {
-    const rev = await fetch(`${PRIMARY_HOST}/api/models/${MODEL_ID}/revision/main`);
+    // 裸 await fetch 的停滞会让 createPipeline 永挂 → pipePromise 永 pending →
+    // 串行队列队头死（治挂死 L1）：12s 兜底 reject，失败不落 sha，下次重试
+    const rev = await withTimeoutMs(
+      fetch(`${PRIMARY_HOST}/api/models/${MODEL_ID}/revision/main`),
+      REVISION_FETCH_TIMEOUT_MS,
+      `模型源 revision 获取超时（${REVISION_FETCH_TIMEOUT_MS / 1000}s）`
+    );
     if (!rev.ok) return null;
     sha = ((await rev.json()) as { sha?: string }).sha ?? null;
     if (!sha) return null;
@@ -166,6 +207,39 @@ async function ensureModelCached(base: string): Promise<void> {
   emitProgress(PROGRESS_FILES_COMPLETE, { done: MODEL_FILES.length, total: MODEL_FILES.length });
 }
 
+/** 构建 transformers 管线（wasm proxy 优先：推理移出主线程，治整页冻结） */
+async function buildPipeline(transformers: typeof import('@huggingface/transformers')): Promise<TtsPipeline> {
+  // ort WASM 本地伺服（/st-wasm/ 与库内嵌套 onnxruntime-web 版本严格配套）
+  const wasm = transformers.env.backends.onnx.wasm;
+  if (wasm) wasm.wasmPaths = '/st-wasm/';
+  // proxy=true 让 ORT 自建 worker 跑 WASM 推理（WebView 无 crossOriginIsolated，
+  //  numThreads 恒 1，若留在调用线程 = 主线程，整页在每次推理期间冻结）。
+  // worker 加载失败（CSP/MIME 等）时 pipeline 构建抛错 → 回退主线程重试一次并广播
+  if (wasm) wasm.proxy = true;
+  try {
+    const pipe = (await withTimeoutMs(
+      transformers.pipeline('text-to-speech', MODEL_ID, { device: 'wasm' }) as Promise<unknown>,
+      PIPELINE_BUILD_TIMEOUT_MS,
+      `Supertonic 管线构建超时（${PIPELINE_BUILD_TIMEOUT_MS / 1000}s）`
+    )) as unknown as TtsPipeline;
+    wasmProxyActive = true;
+    wasmProxySettled = true;
+    return pipe;
+  } catch (error) {
+    if (!wasm || wasm.proxy !== true) throw error;
+    wasm.proxy = false;
+    emitWasmFallback();
+    const pipe = (await withTimeoutMs(
+      transformers.pipeline('text-to-speech', MODEL_ID, { device: 'wasm' }) as Promise<unknown>,
+      PIPELINE_BUILD_TIMEOUT_MS,
+      `Supertonic 管线构建超时（${PIPELINE_BUILD_TIMEOUT_MS / 1000}s）`
+    )) as unknown as TtsPipeline;
+    wasmProxyActive = false;
+    wasmProxySettled = true;
+    return pipe;
+  }
+}
+
 async function createPipeline(): Promise<TtsPipeline> {
   const transformers = await import('@huggingface/transformers');
   const { Capacitor } = await import('@capacitor/core');
@@ -174,30 +248,32 @@ async function createPipeline(): Promise<TtsPipeline> {
   if (!source) throw new Error('模型源不可达（镜像 sha 预取失败）');
   cachedModelBase = source.base;
   await ensureModelCached(source.base);
-  // 文件齐备 → 管线构建（真机首次构建 262MB WASM session 可达数分钟）
+  // 文件齐备 → 管线构建（真机首次构建 262MB WASM session 可达数分钟，600s 上限兜终态）
   emitProgress(SUPERTONIC_PROGRESS_INITIALIZING);
   transformers.env.allowLocalModels = false;
   transformers.env.remoteHost = source.sha
     ? PRIMARY_HOST
     : FALLBACK_HOST;
   if (source.sha) transformers.env.remotePathTemplate = `api/resolve-cache/models/{model}/${source.sha}/`;
-  // ort WASM 本地伺服（/st-wasm/ 与库内嵌套 onnxruntime-web 版本严格配套）
-  const wasm = transformers.env.backends.onnx.wasm;
-  if (wasm) wasm.wasmPaths = '/st-wasm/';
-  const pipe = (await transformers.pipeline('text-to-speech', MODEL_ID, {
-    device: 'wasm',
-  })) as unknown as TtsPipeline;
+  const pipe = await buildPipeline(transformers);
   emitProgress(100);
   return pipe;
 }
 
 function getPipeline(): Promise<TtsPipeline> {
   pipePromise ??= createPipeline().catch((error) => {
+    // 失败/超时统一重置：pending 永挂的 pipePromise 会让下一次调用拿到死 promise
     pipePromise = null;
     emitProgress(-1);
     throw error;
   });
   return pipePromise;
+}
+
+/** 重置进程级状态（编排器 poke 分级升级用）：丢弃 pending 的管线构建与会话 */
+export function resetSupertonicEngineState(): void {
+  pipePromise = null;
+  emitProgress(-1);
 }
 
 /** 音色缺失时按需补拉（进程重启后的首块合成前） */
@@ -228,9 +304,11 @@ export async function isSupertonicModelReady(): Promise<boolean> {
   }
 }
 
-/** 模型是否正在下载/初始化（供 UI 展示进度行/避免重复弹确认框） */
+/** 模型是否正在下载/构建管线（供 UI 展示进度行/避免重复弹确认框/编排器 phase 豁免）。
+ *  progress 初始 -1（sha 预取期无进度事件）也曾误报 false → 确认框重复弹：凡
+ *  pipePromise 在途且未到 100 即视为进行中 */
 export function isSupertonicDownloading(): boolean {
-  return pipePromise != null && progressPercent !== 100 && progressPercent !== -1;
+  return pipePromise != null && progressPercent !== 100;
 }
 
 /** 预热（确认框「下载并启用」后调用）：触发模型下载与管线构建 */
@@ -247,6 +325,9 @@ export class SupertonicEngine implements TtsEngine {
   private prefetch: { text: string; rate: number; promise: Promise<Blob> } | null = null;
   /** 扩散模型单实例串行推理（并发无合同且内存吃紧） */
   private queue: Promise<unknown> = Promise.resolve();
+  /** 在途合成合并表（键 = 文本 × 倍速）：poke/切档重排同块时复用在途推理，
+   *  不再往串行队列队头后面堆积重复 synth（治队列无限增长） */
+  private inflightSynth = new Map<string, Promise<Blob>>();
 
   isAvailable(): boolean {
     return typeof window !== 'undefined';
@@ -266,8 +347,16 @@ export class SupertonicEngine implements TtsEngine {
   }
 
   private enqueueSynth(text: string, rate: number): Promise<Blob> {
+    // speed 在合成期生效：rate 必须入合并键（piper 结果与倍速无关只入 text，不可统一）
+    const key = `${rate}\u0000${text}`;
+    const existing = this.inflightSynth.get(key);
+    if (existing) return existing;
     const result = this.queue.then(() => this.synthesize(text, rate));
     this.queue = result.catch(() => undefined);
+    const settled = result.finally(() => this.inflightSynth.delete(key));
+    // Map 里存 settle 即清的视图；吞掉 rejection 防 unhandled（消费方各自 await result）
+    settled.catch(() => undefined);
+    this.inflightSynth.set(key, result);
     return result;
   }
 
@@ -344,6 +433,7 @@ export class SupertonicEngine implements TtsEngine {
   dispose(): void {
     this.cancel();
     this.prefetch = null;
+    this.inflightSynth.clear();
   }
 }
 

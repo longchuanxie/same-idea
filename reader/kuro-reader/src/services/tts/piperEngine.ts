@@ -2,6 +2,7 @@ import { CapacitorHttp } from '@capacitor/core';
 import type * as PiperTts from '@mintplex-labs/piper-tts-web';
 
 import { playBlob, type BlobPlaybackControls } from './blobPlayback';
+import { withTimeoutMs } from './timeout';
 import type { TtsEngine, TtsSpeakContext, TtsSpeakHandlers } from './types';
 
 /** Piper 中文音色(单女声,medium 质量 ~60-80MB,首次使用时下载并存入 OPFS) */
@@ -24,6 +25,13 @@ const MODEL_PROGRESS_RANGE_START = 5;
 const MODEL_PROGRESS_RANGE_SPAN = 90;
 /** 原生通道下载读取超时（大文件走慢速镜像时放宽） */
 const MODEL_DOWNLOAD_READ_TIMEOUT_MS = 600000;
+/** 流式读取的不活动超时：连接建立后单次 read() 停滞超过该窗口判死源切换下一源
+ *  （旧实现进入流式读取后完全不限时，停滞流会把 activeDownload 永久挂死） */
+const MODEL_STREAM_IDLE_TIMEOUT_MS = 30000;
+/** 会话构建上限：OPFS 载入 + wasm 初始化合法耗时数十秒，但不得静默永挂 */
+const SESSION_BUILD_TIMEOUT_MS = 600000;
+/** 原生直写大文件的单文件超时（与 supertonic 同款 FileTransfer 路线） */
+const NATIVE_FILE_TRANSFER_TIMEOUT_MS = 600000;
 /** 进度值：-2 = 原生通道下载中（无细粒度进度）；-1 = 空闲 */
 export const PROGRESS_INDETERMINATE = -2;
 
@@ -126,6 +134,8 @@ async function piperFilesIntact(): Promise<boolean> {
 
 let modulePromise: Promise<PiperModule> | null = null;
 let sessionPromise: Promise<PiperSession> | null = null;
+/** 会话构建进行中（createSession 从发起到 settle）：编排器 phase 豁免的判据之一 */
+let sessionBuilding = false;
 
 function loadModule(): Promise<PiperModule> {
   modulePromise ??= import('@mintplex-labs/piper-tts-web');
@@ -158,29 +168,42 @@ function emitFileProgress(url: string, total: number, loaded: number): void {
   if (percent > progressPercent) emitProgress(percent);
 }
 
-/** 创建推理会话(模型已在 OPFS 时直接加载);失败后清空缓存以便重试 */
+/** 创建推理会话(模型已在 OPFS 时直接加载);失败后清空缓存以便重试。
+ *  会话构建是「模型就绪后的一段合法长静默」（OPFS 载入全程无事件）：入口补
+ *  不确定态进度让 UI 可见，600s 上限兜终态（超时 reset 可重试）。 */
 function createSession(): Promise<PiperSession> {
   // onnxWasm 基座按环境切换：dev 下 Vite 只对 node_modules 的 ?import 模块请求正确伺服
   // （public 静态文件会 500）；生产构建 public/piper-wasm 随 dist 拷入 APK。
   const onnxWasmBase = import.meta.env.DEV ? '/node_modules/onnxruntime-web/dist/' : '/piper-wasm/';
   sessionPromise ??= loadModule()
-    .then((tts) =>
-      tts.TtsSession.create({
-        voiceId: PIPER_VOICE_ID,
-        // WASM 本地伺服：库默认 CDN（cdnjs/jsdelivr）在部分网络不可达，
-        // 且 node_modules 的 ort JS 版本须与本地 wasm 匹配，防 CDN 版本漂移错配
-        wasmPaths: {
-          onnxWasm: onnxWasmBase,
-          piperData: '/piper-wasm/piper_phonemize.data',
-          piperWasm: '/piper-wasm/piper_phonemize.wasm',
-        },
-        // 会话初始化若仍需取模型（如朗读时自动重试路径），进度同样汇入广播
-        progress: (progress) => emitFileProgress(progress.url, progress.total, progress.loaded),
-      })
-    )
+    .then((tts) => {
+      sessionBuilding = true;
+      emitProgress(PROGRESS_INDETERMINATE);
+      return withTimeoutMs(
+        tts.TtsSession.create({
+          voiceId: PIPER_VOICE_ID,
+          // WASM 本地伺服：库默认 CDN（cdnjs/jsdelivr）在部分网络不可达，
+          // 且 node_modules 的 ort JS 版本须与本地 wasm 匹配，防 CDN 版本漂移错配
+          wasmPaths: {
+            onnxWasm: onnxWasmBase,
+            piperData: '/piper-wasm/piper_phonemize.data',
+            piperWasm: '/piper-wasm/piper_phonemize.wasm',
+          },
+          // 会话初始化若仍需取模型（如朗读时自动重试路径），进度同样汇入广播
+          progress: (progress) => emitFileProgress(progress.url, progress.total, progress.loaded),
+        }),
+        SESSION_BUILD_TIMEOUT_MS,
+        `Piper 会话构建超时（${SESSION_BUILD_TIMEOUT_MS / 1000}s）`
+      );
+    })
     .catch((error) => {
       sessionPromise = null;
       throw error;
+    })
+    .finally(() => {
+      sessionBuilding = false;
+      // 独立会话构建（无下载在途）结束时收回不确定态；下载路径由 preload 的 finally 归位
+      if (activeDownload == null) emitProgress(-1);
     });
   return sessionPromise;
 }
@@ -248,6 +271,39 @@ const MODEL_SOURCES: ModelSource[] = [
   },
 ];
 
+/**
+ * 原生直写下载大文件（FileTransfer → Cache 目录 → convertFileSrc 流式读回）：
+ * CapacitorHttp 的 arraybuffer 过桥在 28MB+ 实测挂死（base64 逐块拼接过桥，仓库
+ * supertonic 判例），63MB 模型绝不能上桥——与 supertonic 同款路线，桥上零字节。
+ */
+async function fetchModelBytesNative(url: string, fileName: string): Promise<Blob> {
+  const { Capacitor } = await import('@capacitor/core');
+  const { FileTransfer } = await import('@capacitor/file-transfer');
+  const { Filesystem, Directory } = await import('@capacitor/filesystem');
+  const path = `piper-model/${fileName}`;
+  let uri: string;
+  try {
+    uri = (await Filesystem.getUri({ directory: Directory.Cache, path })).uri;
+  } catch {
+    // 文件不存在时 getUri 抛错——建空档再取（FileTransfer 需要目标 URI）
+    await Filesystem.writeFile({ directory: Directory.Cache, path, data: '' });
+    uri = (await Filesystem.getUri({ directory: Directory.Cache, path })).uri;
+  }
+  try {
+    await Promise.race([
+      FileTransfer.downloadFile({ url, path: uri, progress: false }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('模型文件下载超时')), NATIVE_FILE_TRANSFER_TIMEOUT_MS)
+      ),
+    ]);
+    const res = await fetch(Capacitor.convertFileSrc(uri));
+    if (!res.ok) throw new Error(`本地读取失败 HTTP ${res.status}`);
+    return await res.blob();
+  } finally {
+    void Filesystem.deleteFile({ directory: Directory.Cache, path }).catch(() => undefined);
+  }
+}
+
 async function fetchModelFile(
   relPath: string,
   onProgress: (loaded: number, total: number) => void,
@@ -271,7 +327,13 @@ async function fetchModelFile(
         const chunks: BlobPart[] = [];
         let loaded = 0;
         for (;;) {
-          const { done, value } = await reader.read();
+          // 滑动不活动超时：流建立后单次 read() 停滞 30s 判死源（abort 传导 +
+          // race 兜底），不再无限等——停滞流曾把 activeDownload 永久挂死
+          const { done, value } = await withTimeoutMs(
+            reader.read(),
+            MODEL_STREAM_IDLE_TIMEOUT_MS,
+            '模型下载流停滞超时'
+          );
           if (done) break;
           chunks.push(value);
           loaded += value.length;
@@ -282,12 +344,19 @@ async function fetchModelFile(
       return new Blob([await res.arrayBuffer()]);
     } catch (error) {
       clearTimeout(connectTimer);
+      controller.abort();
       lastError = error;
     }
-    // 二级：CapacitorHttp 原生请求（WebView 跨源被 CORS 拦截时仍可下载；
-    // 原生栈无 CORS 且能跟随 307/302，镜像解析失败时回退 origin 直拼 URL）
+    // 二级：原生通道（WebView 跨源被 CORS 拦截时仍可下载；原生栈无 CORS 且能跟随
+    // 307/302，镜像解析失败时回退 origin 直拼 URL）。原生平台的大文件（.onnx 63MB）
+    // 走 FileTransfer 原生直写 + convertFileSrc 读回（CapacitorHttp 过桥 28MB+ 挂死，
+    // supertonic 判例）；Web 平台与小配置（.onnx.json ~5KB）保留 CapacitorHttp。
     try {
       onIndeterminate();
+      const isNative = (await import('@capacitor/core')).Capacitor.isNativePlatform();
+      if (isNative && !relPath.endsWith('.json')) {
+        return await fetchModelBytesNative(url, relPath.replace(/\//g, '_'));
+      }
       const res = await CapacitorHttp.get({ url, responseType: 'arraybuffer', connectTimeout: MODEL_SOURCE_CONNECT_TIMEOUT_MS, readTimeout: MODEL_DOWNLOAD_READ_TIMEOUT_MS });
       return capacitorHttpDataToBlob(res.data);
     } catch (error) {
@@ -297,9 +366,6 @@ async function fetchModelFile(
   throw lastError instanceof Error ? lastError : new Error('模型源全部不可达');
 }
 
-/**
- * 预下载音色模型并初始化推理会话。
- * 并发调用共享同一次下载；进度经 subscribePiperDownloadProgress 广播。
 /**
  * 预下载音色模型并初始化推理会话。
  * 并发调用共享同一次下载；进度经 subscribePiperDownloadProgress 广播。
@@ -344,6 +410,21 @@ export function isPiperDownloading(): boolean {
   return activeDownload != null;
 }
 
+/** 下载或会话构建进行中（编排器 phase 豁免判据：这两段是合法长静默，由各自的
+ *  deadline 兜底，块终态看门狗与 poke 升级在此期间完全基置） */
+export function isPiperBusy(): boolean {
+  return activeDownload != null || sessionBuilding;
+}
+
+/** 重置进程级状态（编排器 poke 分级升级用）：丢弃缓存会话。
+ *  仅在无 phase（activeDownload/sessionBuilding 均空）时被调用——phase 豁免保证
+ *  进行中的 63MB 下载/会话构建不会被误杀。 */
+export function resetPiperEngineState(): void {
+  sessionPromise = null;
+  sessionBuilding = false;
+  emitProgress(-1);
+}
+
 /** 订阅音色包下载进度（订阅即回放当前进度；-2 = 原生通道下载无细粒度进度；-1 = 无下载）；返回退订函数 */
 export function subscribePiperDownloadProgress(listener: (percent: number) => void): () => void {
   progressListeners.add(listener);
@@ -382,6 +463,9 @@ export class PiperEngine implements TtsEngine {
   private prefetch: { text: string; promise: Promise<Blob> } | null = null;
   /** 会话内 predict 串行队列：现场推理与后台预合成共用，杜绝并发 predict（同会话并发无合同） */
   private queue: Promise<unknown> = Promise.resolve();
+  /** 在途推理合并表（键 = 文本）：poke/切倍速重排同块时复用在途 predict，
+   *  不再往串行队列队头后面堆积重复推理（合成结果与倍速无关，键无需 rate） */
+  private inflightPredict = new Map<string, Promise<Blob>>();
 
   isAvailable(): boolean {
     return typeof window !== 'undefined';
@@ -395,15 +479,27 @@ export class PiperEngine implements TtsEngine {
     this.prefetch = { text, promise };
   }
 
+  /** 合成结果与倍速无关：播放中的倍速切换经直播放变速（playbackRate）生效，
+   *  当前块零重推理（返回 false 时编排器退回整块重播路径） */
+  setRate(rate: number): boolean {
+    return this.playback?.setRate(rate) ?? false;
+  }
+
   speak(text: string, ctx: TtsSpeakContext, handlers: TtsSpeakHandlers): void {
     const token = ++this.tokenRef;
     void this.speakAsync(text, ctx, handlers, token);
   }
 
-  /** 排入串行队列执行一次推理；队列吞掉前置失败，本结果照常 reject 给调用方 */
+  /** 排入串行队列执行一次推理；队列吞掉前置失败，本结果照常 reject 给调用方。
+   *  同文本在途请求合并：返回同一 promise，settle 即出表 */
   private enqueuePredict(text: string): Promise<Blob> {
+    const existing = this.inflightPredict.get(text);
+    if (existing) return existing;
     const result = this.queue.then(() => this.predictWav(text));
     this.queue = result.catch(() => undefined);
+    const settled = result.finally(() => this.inflightPredict.delete(text));
+    settled.catch(() => undefined); // 清理视图吞错；消费方各自 await result
+    this.inflightPredict.set(text, result);
     return result;
   }
 
@@ -460,5 +556,6 @@ export class PiperEngine implements TtsEngine {
   dispose(): void {
     this.cancel();
     this.prefetch = null;
+    this.inflightPredict.clear();
   }
 }

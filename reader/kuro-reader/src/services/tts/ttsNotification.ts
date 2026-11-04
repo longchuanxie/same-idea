@@ -43,11 +43,21 @@ let permissionDeniedNotified = false;
 /** 串行队列：start/update/stop 必须严格按提交顺序落地（乱序完成会让
  *  旧状态覆盖新状态，或让撤场先于上屏发生） */
 let queue: Promise<void> = Promise.resolve();
+/** 单操作兜底时限：桥调用丢失（PluginCall 永不 settle）时通知链不至永堵 */
+const NOTIFICATION_OP_TIMEOUT_MS = 10000;
 
 const contentSignature = (content: TtsNotificationContent): string => `${content.title}\u0000${content.body}`;
 
 function enqueue(operation: () => Promise<void>): Promise<void> {
-  const run = queue.then(operation, operation);
+  // 每操作 10s 超时 race：队列假设每个插件调用必然 settle，桥异常丢失时旧实现
+  // 会把整个通知链永久堵死（后续 start/update/stop 全部排队等它）
+  const exec = () => Promise.race([
+    operation(),
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, NOTIFICATION_OP_TIMEOUT_MS);
+    }),
+  ]);
+  const run = queue.then(exec, exec);
   queue = run.catch(() => undefined);
   return run;
 }

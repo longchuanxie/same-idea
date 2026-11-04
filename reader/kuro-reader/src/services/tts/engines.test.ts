@@ -11,6 +11,7 @@ class FakeUtterance {
   rate = 1;
   pitch = 1;
   lang = '';
+  onstart: (() => void) | null = null;
   onend: (() => void) | null = null;
   onerror: ((event: { error: string }) => void) | null = null;
   constructor(text: string) {
@@ -35,6 +36,7 @@ class FakeAudio {
   onerror: (() => void) | null = null;
   play = vi.fn(() => Promise.resolve());
   pause = vi.fn();
+  load = vi.fn();
   removeAttribute = vi.fn();
   constructor() {
     FakeAudio.instances.push(this);
@@ -282,5 +284,78 @@ describe('engineSelector: Supertonic 试验档', () => {
     // auto 链落系统/神经网络，不会是 supertonic
     const auto = resolveEngine({ engine: 'auto', serverUrl: '', serverModel: '', serverVoice: '' });
     expect(auto.id).not.toBe('supertonic');
+  });
+});
+
+describe('ServerTtsEngine 挂死兜底（自部署服务半开连接）', () => {
+  const config = { url: 'http://nas:9880', model: 'gpt-sovits', voice: 'xiaoai' };
+
+  it('fetch 挂起：30s 内按超时报错，不再永久 pending', async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockReturnValueOnce(new Promise(() => undefined));
+      const engine = new ServerTtsEngine(config);
+      const onDone = vi.fn();
+      const onError = vi.fn();
+      engine.speak('正文。', { rate: 1, lang: 'zh-CN' }, { onDone, onError });
+      await vi.advanceTimersByTimeAsync(29999);
+      expect(onError).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0][0].message).toContain('超时');
+      expect(onDone).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancel 中断在途请求：底层 fetch 的 AbortSignal 置 aborted（播放中改配置不堆积旧请求）', async () => {
+    const engine = new ServerTtsEngine(config);
+    let capturedSignal: AbortSignal | null | undefined;
+    fetchMock.mockImplementationOnce(async (_url: unknown, init?: RequestInit) => {
+      capturedSignal = init?.signal;
+      return new Promise(() => undefined);
+    });
+    engine.speak('正文。', { rate: 1, lang: 'zh-CN' }, { onDone: vi.fn(), onError: vi.fn() });
+    await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(capturedSignal!.aborted).toBe(false);
+    engine.cancel();
+    expect(capturedSignal!.aborted).toBe(true);
+  });
+});
+
+describe('WebSpeechEngine 播报级看门狗（mid-utterance onend 丢失兜底）', () => {
+  it('onstart 后 onend 永不回调：期限内补发终态（Web 无原生心跳的唯一兜底）', async () => {
+    vi.useFakeTimers();
+    try {
+      const engine = new WebSpeechEngine();
+      const onDone = vi.fn();
+      const onError = vi.fn();
+      engine.speak('你好。', { rate: 1, lang: 'zh-CN' }, { onDone, onError });
+      spoken[0].onstart?.();
+      // 窗口 = max(8s, 3字/4字每秒×2×1000ms=1.5s) = 8s：差 1ms 不补发
+      await vi.advanceTimersByTimeAsync(7999);
+      expect(onDone).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onDone).toHaveBeenCalledTimes(1);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('正常 onend 到点即清看门狗：不重复补发终态', async () => {
+    vi.useFakeTimers();
+    try {
+      const engine = new WebSpeechEngine();
+      const onDone = vi.fn();
+      engine.speak('你好。', { rate: 1, lang: 'zh-CN' }, { onDone, onError: vi.fn() });
+      spoken[0].onstart?.();
+      spoken[0].onend?.();
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(onDone).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

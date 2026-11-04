@@ -65,7 +65,7 @@ import { vocabRepo, vocabEntryId } from '@/services/storage/vocabRepo';
 import { recordUsageSignal } from '@/services/telemetry/usageSignals';
 import { loadTextContentDetailed, resolveTextChapterIndex, type TextChapter } from '@/services/textContent';
 import { isPiperDownloading, normalizePiperDownloadPercent, piperModelStored, preloadPiperModel, PROGRESS_INDETERMINATE, subscribePiperDownloadProgress } from '@/services/tts/piperEngine';
-import { isSupertonicDownloading, isSupertonicModelReady, subscribeSupertonicDownloadProgress, warmSupertonicModel } from '@/services/tts/supertonicEngine';
+import { isSupertonicDownloading, isSupertonicModelReady, subscribeSupertonicDownloadProgress, subscribeSupertonicWasmFallback, SUPERTONIC_PROGRESS_INITIALIZING, warmSupertonicModel } from '@/services/tts/supertonicEngine';
 import {
   clearTtsPlaybackNotification,
   requestTtsPlaybackNotificationPermission,
@@ -182,6 +182,8 @@ const SPEECH_FOLLOW_ZONE_END = 0.85;
 const SPEECH_PAGINATION_POLL_MS = 50;
 /** 听书起播等待分页的上限：超时按现状从章首裸播（不带页边界），宁可起点不完美不可迟迟不出声 */
 const SPEECH_PAGINATION_WAIT_MS = 3000;
+/** 空章节自动续播的连续上限：越过即判整本无正文可读，停播+toast（防全空书的新式死循环） */
+const MAX_CONSECUTIVE_EMPTY_TTS_CHAPTERS = 10;
 /** 跨章预分页预热的兜底延迟（requestIdleCallback 不可用时） */
 const WARM_PAGINATION_DELAY_MS = 1500;
 // 书签 / 批注
@@ -253,6 +255,10 @@ export const TextReaderPage: React.FC = () => {
   /** 起播等待窗口（分页/位置恢复未就绪的轮询期）内按下的暂停意图：begin 后立即落实，
    *  否则用户暂停的是尚未 start 的会话（空操作），等待结束就无视意图直接出声 */
   const speechWaitPauseRef = useRef(false);
+  /** 空章节自动续播的连续计数（防全空书死循环；落在非空章即清零） */
+  const consecutiveEmptyTtsChaptersRef = useRef(0);
+  /** 已自动续播过的空章锚点（bookId:chapterIndex）：同章 effect 重跑不重复推进 */
+  const emptyTtsAdvanceAnchorRef = useRef<string | null>(null);
   const [isProgressDragging, setIsProgressDragging] = useState(false);
   const [dragPercent, setDragPercent] = useState(0);
   const isLandscapeViewport = useLandscapeViewport(TEXT_READER_COLUMNS_MEDIA_QUERY);
@@ -1204,15 +1210,33 @@ export const TextReaderPage: React.FC = () => {
   const [neuralDownloadPercent, setNeuralDownloadPercent] = useState<number | null>(null);
   /** Supertonic 下载/初始化状态：null=空闲，-2=初始化中，-3=文件计数不可用，0-99=下载中，100=就绪 */
   const [supertonicDownload, setSupertonicDownload] = useState<{ percent: number; done: number; total: number } | null>(null);
+  /** Supertonic 管线构建中（-2 态）：悬浮条进度透传用 */
+  const [supertonicInitializing, setSupertonicInitializing] = useState(false);
+  // 下载完成（100）事件：临时引擎热切回真引擎（neural/supertonic 下载期的系统语音朗读
+  // 至此切回用户所选引擎，从当前块续播——兑现确认框「完成后自动切换」的承诺）
+  const speechRefreshRef = useRef<(() => void) | null>(null);
+  speechRefreshRef.current = speech.refreshEngine;
   useEffect(
-    () => subscribePiperDownloadProgress((percent) => setNeuralDownloadPercent(normalizePiperDownloadPercent(percent))),
+    () => subscribePiperDownloadProgress((percent) => {
+      setNeuralDownloadPercent(normalizePiperDownloadPercent(percent));
+      if (percent === 100) speechRefreshRef.current?.();
+    }),
     []
   );
   useEffect(
     () => subscribeSupertonicDownloadProgress((percent, detail) => {
+      setSupertonicInitializing(percent === SUPERTONIC_PROGRESS_INITIALIZING);
       setSupertonicDownload(percent >= 0 && percent !== 100 ? { percent, done: detail?.done ?? 0, total: detail?.total ?? 0 } : null);
+      if (percent === 100) speechRefreshRef.current?.();
     }),
     []
+  );
+  // Supertonic wasm proxy 失败回退主线程：一次性明示（推理重回主线程的界面卡顿预期）
+  useEffect(
+    () => subscribeSupertonicWasmFallback(() => {
+      showToast(t('Supertonic 推理已回退兼容模式，朗读长句时界面可能短暂卡顿'));
+    }),
+    [showToast]
   );
   const handleTtsEngineChange = useCallback(async (engine: TtsEngineOption) => {
     // 已取消过下载确认的用户不再重复打扰:再次主动选择即视为同意,直接启用
@@ -1282,7 +1306,33 @@ export const TextReaderPage: React.FC = () => {
 
   const { start: speechStart, stop: speechStop } = speech;
   useEffect(() => {
-    if (!ttsActive || !chapterSpeechText) return;
+    if (!ttsActive) return;
+    // 空章节：旧实现裸早退——ttsActive 已置 true 且上一章 cleanup 已 speechStop，
+    // speech.speaking 恒 false、悬浮条 synthesizing 条件永久转圈、暂停键对死会话空转、
+    // onFinished 永不触发（自动续播链条也断）。改为驱动与 onFinished 相同的续播路径：
+    // 跳到下一章；全书尽则收听书；连续空章设上限防新式死循环。
+    // 章节未就绪（currentChapter 为空，如初始加载期）不算空章——等加载完成再判
+    if (currentChapter != null && !chapterSpeechText.trim()) {
+      const anchor = `${bookId}:${currentChapterIndex}`;
+      if (emptyTtsAdvanceAnchorRef.current === anchor) return;
+      emptyTtsAdvanceAnchorRef.current = anchor;
+      consecutiveEmptyTtsChaptersRef.current += 1;
+      if (consecutiveEmptyTtsChaptersRef.current > MAX_CONSECUTIVE_EMPTY_TTS_CHAPTERS) {
+        consecutiveEmptyTtsChaptersRef.current = 0;
+        emptyTtsAdvanceAnchorRef.current = null;
+        setTtsActive(false);
+        showToast(t('连续多章无正文，已停止听书'));
+        return;
+      }
+      if (currentChapterIndexRef.current < chaptersRef.current.length - 1) {
+        goToNextChapterRef.current?.();
+      } else {
+        setTtsActive(false);
+      }
+      return;
+    }
+    consecutiveEmptyTtsChaptersRef.current = 0;
+    emptyTtsAdvanceAnchorRef.current = null;
     let cancelled = false;
     const begin = () => {
       if (cancelled) return;
@@ -3302,6 +3352,13 @@ export const TextReaderPage: React.FC = () => {
           paused={speech.paused}
           engineLabel={speech.engineLabel}
           synthesizing={speech.synthesizing || (ttsActive && !speech.speaking)}
+          downloadPercent={
+            settings.ttsEngine === 'neural'
+              ? neuralDownloadPercent
+              : settings.ttsEngine === 'supertonic'
+                ? (supertonicInitializing ? PROGRESS_INDETERMINATE : supertonicDownload?.percent ?? null)
+                : null
+          }
           onCycleRate={speech.cycleRate}
           onPauseResume={() => {
             if (speech.paused) {
@@ -3503,7 +3560,7 @@ export const TextReaderPage: React.FC = () => {
         onConfirm={() => {
           setPendingNeuralConfirm(false);
           useAppStore.getState().updateSettings({ ttsEngine: 'neural' });
-          showToast(t('正在后台下载离线语音包，期间朗读先走系统语音'));
+          showToast(t('正在后台下载离线语音包，下载期间暂用系统语音朗读，完成后自动切换'));
           void preloadPiperModel()
             .then(() => showToast(t('离线语音包已就绪，之后可离线朗读')))
             .catch(() => showToast(t('语音包下载失败，将在下次朗读时自动重试')));
@@ -3523,7 +3580,7 @@ export const TextReaderPage: React.FC = () => {
         onConfirm={() => {
           setPendingSupertonicConfirm(false);
           useAppStore.getState().updateSettings({ ttsEngine: 'supertonic' });
-          showToast(t('正在后台下载 Supertonic 模型，期间朗读先走当前引擎'));
+          showToast(t('正在后台下载 Supertonic 模型，下载期间暂用系统语音朗读，完成后自动切换'));
           void warmSupertonicModel()
             .then(() => showToast(t('Supertonic 模型已就绪')))
             .catch(() => showToast(t('Supertonic 模型下载失败，将在下次启用时自动重试')));

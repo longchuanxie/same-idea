@@ -1032,7 +1032,6 @@
   "正在翻你读过的部分…": "Going through what you've read…",
   "正在翻书…": "Flipping pages…",
   "正在翻译…": "Translating…",
-  "正在后台下载离线语音包，期间朗读先走系统语音": "Offline voice pack downloading in background — playback uses system voice meanwhile",
   "正在连接...": "Connecting…",
   "正在连接…": "Connecting…",
   "正在生成{{taskLabel}}": "Generating {{taskLabel}}",
@@ -1210,9 +1209,15 @@
   "试验中的高保真神经语音（本地离线推理）。首次使用需下载约 260MB 模型。": "Experimental high-fidelity neural voice (on-device offline). First use downloads a ~260MB model.",
   "下载 Supertonic 语音模型": "Download Supertonic voice model",
   "Supertonic 为试验中的高保真神经语音，需先下载约 260MB 模型（仅一次，之后离线可用）。是否继续？": "Supertonic is an experimental high-fidelity neural voice. It requires a one-time ~260MB model download (offline afterwards). Continue?",
-  "正在后台下载 Supertonic 模型，期间朗读先走当前引擎": "Downloading the Supertonic model in the background; reading continues on the current engine",
   "Supertonic 模型已就绪": "Supertonic model ready",
   "Supertonic 模型下载失败，将在下次启用时自动重试": "Supertonic model download failed; it will retry next time you enable it",
   "模型下载中 {{done}}/{{total}} 个文件，完成后自动离线可用。": "Downloading model files {{done}}/{{total}}, offline-ready when complete.",
-  "模型下载完成，正在初始化（首次约需数分钟，请保持页面打开）": "Download complete, initializing model (first time takes several minutes; keep this page open)"
+  "模型下载完成，正在初始化（首次约需数分钟，请保持页面打开）": "Download complete, initializing model (first time takes several minutes; keep this page open)",
+  "「{{label}}」长时间无响应，已重置语音引擎重试": "“{{label}}” is not responding; the voice engine has been reset to retry",
+  "连续多章无正文，已停止听书": "Several chapters in a row have no text; playback stopped",
+  "下载中": "Downloading",
+  "下载中 {{downloadPercent}}%": "Downloading {{downloadPercent}}%",
+  "正在后台下载 Supertonic 模型，下载期间暂用系统语音朗读，完成后自动切换": "Downloading the Supertonic model in the background; reading uses the system voice until it finishes, then switches automatically",
+  "正在后台下载离线语音包，下载期间暂用系统语音朗读，完成后自动切换": "Offline voice pack downloading in the background; reading uses the system voice until it finishes, then switches automatically",
+  "Supertonic 推理已回退兼容模式，朗读长句时界面可能短暂卡顿": "Supertonic inference fell back to compatibility mode; the UI may briefly freeze on long sentences"
 }

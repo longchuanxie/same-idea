@@ -1,4 +1,5 @@
 import { playBlob, type BlobPlaybackControls } from './blobPlayback';
+import { withTimeoutMs } from './timeout';
 import type { TtsEngine, TtsSpeakContext, TtsSpeakHandlers } from './types';
 
 export interface ServerTtsConfig {
@@ -6,6 +7,9 @@ export interface ServerTtsConfig {
   model: string;
   voice: string;
 }
+
+/** 单次合成请求的兜底时限：自部署服务半开连接/挂起时按超时报错，不再永久 pending */
+const SPEECH_REQUEST_TIMEOUT_MS = 30000;
 
 /** 规范化用户输入的服务地址:补 http:// 协议、去尾部斜杠(手法同 cloudStorage) */
 export function normalizeServerUrl(raw: string): string {
@@ -26,8 +30,15 @@ export class ServerTtsEngine implements TtsEngine {
   private playback: BlobPlaybackControls | null = null;
   /** 后台预取产物（speed 参与服务端合成，缓存键 = 文本 × 倍速） */
   private prefetch: { text: string; rate: number; promise: Promise<Blob> } | null = null;
+  /** 在途合成请求的 abort 控制器：cancel 时中断底层 fetch（每键全量重播不再堆积旧请求） */
+  private abortController: AbortController | null = null;
 
-  constructor(private readonly config: ServerTtsConfig) {}
+  /** 配置签名（规范化 url+model+voice）：编排器据此比对「配置未变不重启」 */
+  readonly configKey: string;
+
+  constructor(private readonly config: ServerTtsConfig) {
+    this.configKey = `${normalizeServerUrl(config.url)}|${config.model}|${config.voice}`;
+  }
 
   isAvailable(): boolean {
     return normalizeServerUrl(this.config.url).length > 0;
@@ -48,19 +59,30 @@ export class ServerTtsEngine implements TtsEngine {
 
   private async fetchSpeech(text: string, ctx: TtsSpeakContext): Promise<Blob> {
     const base = normalizeServerUrl(this.config.url);
-    const response = await fetch(`${base}/v1/audio/speech`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: this.config.model || 'tts-1',
-        voice: this.config.voice || 'alloy',
-        input: text,
-        speed: ctx.rate,
-        response_format: 'mp3',
-      }),
-    });
-    if (!response.ok) throw new Error(`TTS 服务返回 ${response.status}`);
-    return response.blob();
+    const controller = new AbortController();
+    this.abortController = controller;
+    try {
+      const response = await withTimeoutMs(
+        fetch(`${base}/v1/audio/speech`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: this.config.model || 'tts-1',
+            voice: this.config.voice || 'alloy',
+            input: text,
+            speed: ctx.rate,
+            response_format: 'mp3',
+          }),
+          signal: controller.signal,
+        }),
+        SPEECH_REQUEST_TIMEOUT_MS,
+        `TTS 服务请求超时（${SPEECH_REQUEST_TIMEOUT_MS / 1000}s）`
+      );
+      if (!response.ok) throw new Error(`TTS 服务返回 ${response.status}`);
+      return await withTimeoutMs(response.blob(), SPEECH_REQUEST_TIMEOUT_MS, 'TTS 服务响应读取超时');
+    } finally {
+      if (this.abortController === controller) this.abortController = null;
+    }
   }
 
   private async speakAsync(
@@ -103,6 +125,9 @@ export class ServerTtsEngine implements TtsEngine {
 
   cancel(): void {
     this.tokenRef += 1;
+    // 中断在途合成请求（播放中改配置每键重启时，旧 fetch 不再白白堆积）
+    this.abortController?.abort();
+    this.abortController = null;
     this.playback?.stop();
     this.playback = null;
   }
