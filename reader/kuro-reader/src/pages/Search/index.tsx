@@ -7,7 +7,9 @@ import { FormatBadge } from '@/components/atoms/FormatBadge';
 import { COPY } from '@/constants/copy';
 import { ROUTES, bookDetailPath, knowledgePath, readerPathForBook } from '@/constants/routes';
 import { t } from '@/i18n';
+import { knowledgeTaskLabel } from '@/services/ai/knowledgeTaskLabels';
 import { getKnowledgeTask } from '@/services/ai/knowledgeTasks';
+import { subscribeGenerationQueue } from '@/services/knowledge/generationQueue';
 import { annotationRepo } from '@/services/storage/annotationRepo';
 import { knowledgeRepo } from '@/services/storage/knowledgeRepo';
 import { useLibraryStore } from '@/stores/useLibraryStore';
@@ -43,7 +45,8 @@ export const SearchPage: React.FC = () => {
     loadBooks();
   }, [loadBooks]);
 
-  // 手记与知识件随馆藏一次拉全（本地库体量，客户端过滤即时）
+  // 手记与知识件随馆藏一次拉全（本地库体量，客户端过滤即时）；
+  // 后台队列在别处生成成功时补一拉——搜索结果里的知识件不用等重进页面
   useEffect(() => {
     let cancelled = false;
     annotationRepo.getAll().then((all) => {
@@ -52,8 +55,16 @@ export const SearchPage: React.FC = () => {
     knowledgeRepo.getAll().then((all) => {
       if (!cancelled) setArtifacts(all);
     });
+    const unsubscribe = subscribeGenerationQueue((event) => {
+      if (event.type === 'settled' && event.ok) {
+        knowledgeRepo.getAll().then((all) => {
+          if (!cancelled) setArtifacts(all);
+        });
+      }
+    });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, []);
 
@@ -239,7 +250,7 @@ export const SearchPage: React.FC = () => {
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="font-label text-label-md text-on-surface truncate">{book?.title ?? COPY.globalSearch.orphanBook}</span>
                           <span className="font-label text-label-xs text-on-surface-faint shrink-0 rounded-full border border-outline-variant px-1.5 leading-4">
-                            {task.label}
+                            {knowledgeTaskLabel(task.type)}
                           </span>
                           {matchCount > 1 && (
                             <span className="font-label text-label-xs text-on-surface-faint shrink-0">

@@ -4,6 +4,7 @@ import {
   KNOWLEDGE_TASKS,
   getKnowledgeTask,
   getKnowledgeTasksForKind,
+  regenerateOptionsFor,
 } from '@/services/ai/knowledgeTasks'
 
 const chunkInputBase = {
@@ -163,5 +164,27 @@ describe('任务注册表 · 跨块称呼一致性', () => {
     ]
     const academic = KNOWLEDGE_TASKS['concept-graph'].merge('测试书', conceptPartials) as import('@/types').CharacterGraphData
     expect(academic.nodes.map((n) => n.name).sort()).toEqual(['学习', '强化学习'])
+  })
+})
+
+describe('regenerateOptionsFor · 重新生成沿用原范围', () => {
+  it('范围件返回原 scope——不悄悄升级成全书（任务卡 ↻ 与查看器同一真源）', () => {
+    const artifact = {
+      meta: { scope: { from: 29, to: 59 } },
+    } as Parameters<typeof regenerateOptionsFor>[0]
+    expect(regenerateOptionsFor(artifact)).toEqual({ scope: { from: 29, to: 59 } })
+  })
+
+  it('scope.to 省略（到末尾）原样透传', () => {
+    const artifact = {
+      meta: { scope: { from: 3 } },
+    } as Parameters<typeof regenerateOptionsFor>[0]
+    expect(regenerateOptionsFor(artifact)).toEqual({ scope: { from: 3 } })
+  })
+
+  it('全书件 / 无 meta / 无产物返回 undefined', () => {
+    expect(regenerateOptionsFor({ meta: {} } as Parameters<typeof regenerateOptionsFor>[0])).toBeUndefined()
+    expect(regenerateOptionsFor({} as Parameters<typeof regenerateOptionsFor>[0])).toBeUndefined()
+    expect(regenerateOptionsFor(undefined)).toBeUndefined()
   })
 })

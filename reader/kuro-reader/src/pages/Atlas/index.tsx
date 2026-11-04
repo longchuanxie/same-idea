@@ -7,6 +7,7 @@ import { VerifiedBadge } from '@/components/molecules/knowledge/ReviseControls'
 import { COPY } from '@/constants/copy'
 import { ROUTES, knowledgeSourcePath } from '@/constants/routes'
 import { t } from '@/i18n';
+import { subscribeGenerationQueue } from '@/services/knowledge/generationQueue';
 import { knowledgeRepo } from '@/services/storage/knowledgeRepo'
 import { recordUsageSignal } from '@/services/telemetry/usageSignals'
 import { useLibraryStore } from '@/stores/useLibraryStore'
@@ -38,11 +39,19 @@ export const AtlasPage: React.FC = () => {
   useEffect(() => {
     loadBooks()
     let cancelled = false
-    knowledgeRepo.getAll().then((all) => {
-      if (!cancelled) setArtifacts(all)
+    const refresh = () => {
+      knowledgeRepo.getAll().then((all) => {
+        if (!cancelled) setArtifacts(all)
+      })
+    }
+    refresh()
+    // 别处生成成功的图谱/术语卡当场并入跨书网，不等重进页面
+    const unsubscribe = subscribeGenerationQueue((event) => {
+      if (event.type === 'settled' && event.ok) refresh()
     })
     return () => {
       cancelled = true
+      unsubscribe()
     }
   }, [loadBooks])
 

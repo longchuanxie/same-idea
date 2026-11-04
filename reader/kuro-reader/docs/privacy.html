@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kuro Reader — 隐私政策 / Privacy Policy</title>
+  <meta name="description" content="Kuro Reader 隐私政策：本地优先阅读器，开发者不收集任何用户数据。" />
+  <meta name="theme-color" content="#0A0A0A" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --bg: #0A0A0A; --surface: #1A1A1A; --surface2: #242424;
+      --text: #FDF8F8; --text2: #A8A2A2; --accent: #E53E3E;
+    }
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.75;
+      padding: 48px 20px 80px;
+    }
+    main { max-width: 780px; margin: 0 auto; }
+    h1 { font-size: 28px; font-weight: 800; margin-bottom: 6px; }
+    h2 { font-size: 18px; font-weight: 700; margin: 40px 0 12px; color: var(--text); }
+    .sub, .meta { color: var(--text2); font-size: 14px; }
+    .meta { margin-bottom: 32px; }
+    p, li { font-size: 15px; color: var(--text); }
+    ul { padding-left: 22px; margin: 8px 0; }
+    li { margin: 4px 0; }
+    .card {
+      background: var(--surface); border-radius: 12px; padding: 20px 24px;
+      margin: 14px 0; border-left: 3px solid var(--accent);
+    }
+    table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 14px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--surface2); vertical-align: top; }
+    th { color: var(--text2); font-weight: 600; white-space: nowrap; }
+    .lang-en { border-top: 1px solid var(--surface2); margin-top: 56px; padding-top: 40px; }
+    .lang-en h1 { font-size: 24px; }
+    a { color: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Kuro Reader 隐私政策</h1>
+    <p class="meta">生效日期：2026 年 10 月 25 日 · 本政策适用于 Kuro Reader Android 应用与网页版</p>
+
+    <div class="card">
+      <p><strong>一句话版本：Kuro Reader 是本地优先的私人图书馆——你的书、手记、阅读记录全部只保存在你自己的设备上，开发者不运营任何服务器，不收集、不传输、不出售你的任何数据。</strong></p>
+    </div>
+
+    <h2>1. 数据存储</h2>
+    <p>书籍文件（漫画/文本/PDF）、划线批注、阅读进度、阅读统计、标签与书库结构，全部写入设备上的应用私有存储（IndexedDB / 应用数据目录）。卸载应用即彻底删除。开发者没有账号体系，也没有任何云端数据库。</p>
+
+    <h2>2. AI 功能（用户自备服务）</h2>
+    <p>知识库生成（总结、人物图谱、术语卡等）使用<strong>由你自行配置</strong>的 AI 服务地址与密钥（BYOK）。仅当你主动触发生成时，应用会把所选书籍的正文片段<strong>从你的设备直接发送到你配置的那个服务端</strong>。开发者不经手、不中转、不存储这些内容；生成结果只落在你的设备上。</p>
+
+    <h2>3. 云端导入与多端同步</h2>
+    <p>WebDAV / FTP / OPDS 连接信息（地址、用户名、密码）由你填写，仅保存在设备本地。同步与导入流量发生在<strong>你的设备与你自己的服务器/NAS 之间</strong>，开发者服务器不参与。</p>
+
+    <h2>4. 朗读（TTS）</h2>
+    <p>听书提供三路引擎：系统语音引擎（设备本地）、本地神经语音（WASM，设备内运算）、你自建的服务端（如你自己部署的 Piper 服务）。前两者不出设备；第三者仅连接你指定的地址。</p>
+
+    <h2>5. 系统备份与权限用途</h2>
+    <p>Android 系统的自动备份（Auto Backup）可能把应用数据备份到你自己的 Google 账号（Google 加密存储），开发者无法访问。你也可以在设置中手动导出/导入 JSON 备份文件，文件去向完全由你决定。</p>
+    <table>
+      <tr><th>权限</th><th>用途</th></tr>
+      <tr><td>INTERNET / 网络状态</td><td>连接你自己配置的 WebDAV/FTP/OPDS/AI/TTS 服务端</td></tr>
+      <tr><td>前台服务（媒体播放 / 数据同步）与唤醒锁</td><td>息屏听书不断流、知识库生成时显示进度通知并防止中途被系统冻结</td></tr>
+      <tr><td>通知</td><td>听书播放通知、生成进度通知（可拒绝，不影响使用）</td></tr>
+      <tr><td>开机完成</td><td>设备重启后恢复你已排定的提醒通知</td></tr>
+    </table>
+    <p class="sub">Kuro Reader 不申请读写公共存储、定位、通讯录、电话、短信、相机、麦克风等敏感权限；书籍导入通过系统文件选择器完成，应用只能读取你亲手选中的文件。</p>
+
+    <h2>6. 无广告、无追踪、无出售</h2>
+    <p>应用内无任何广告 SDK、分析统计 SDK 或第三方追踪组件；字体等资源全部内置自托管。我们不收集数据，因此也谈不上与任何第三方共享或出售数据。</p>
+
+    <h2>7. 未成年人</h2>
+    <p>Kuro Reader 不面向儿童定向推广，也不收集任何年龄信息。内容来源完全由使用者自己导入，家长可为设备设置系统级使用限制。</p>
+
+    <h2>8. AI 生成内容</h2>
+    <p>知识库产物由 AI 依据你自己的书籍生成，可能存在错误或不当内容。你可以在「知识库」页或「设置 → 关于」中一键反馈 AI 内容问题。应用内不提供任何分发 AI 内容的公共社区。</p>
+
+    <h2>9. 政策变更与联系</h2>
+    <p>政策如有重大变更会更新本页日期。联系我们：<a href="https://github.com/longchuanxie/same-idea/issues" style="color:#E53E3E">GitHub Issues</a></p>
+
+    <div class="lang-en">
+      <h1>Kuro Reader Privacy Policy</h1>
+      <p class="meta">Effective: October 25, 2026 · Applies to the Kuro Reader Android app and web version</p>
+
+      <div class="card">
+        <p><strong>Short version: Kuro Reader is a local-first personal library. Your books, notes and reading history live only on your own devices. The developer operates no servers and does not collect, transmit, or sell any of your data.</strong></p>
+      </div>
+
+      <h2>1. Data storage</h2>
+      <p>Book files (comics / text / PDF), highlights and annotations, reading progress, statistics, tags and library structure are all written to the app's private storage on your device (IndexedDB / app data directory). Uninstalling the app deletes everything. There is no account system and no developer-run database.</p>
+
+      <h2>2. AI features (bring your own service)</h2>
+      <p>Knowledge-base generation (summaries, character graphs, glossaries, etc.) uses an AI endpoint and API key <strong>you configure yourself</strong>. Only when you explicitly trigger a generation does the app send excerpts of the selected book <strong>directly from your device to that endpoint</strong>. The developer never sees, relays, or stores this content; results are saved on your device only.</p>
+
+      <h2>3. Cloud import and sync</h2>
+      <p>WebDAV / FTP / OPDS credentials are entered by you and stored locally. Sync and import traffic happens <strong>between your device and your own server/NAS</strong>; no developer server is involved.</p>
+
+      <h2>4. Text-to-speech</h2>
+      <p>Three engines are offered: the system TTS engine (on-device), the on-device neural engine (WASM), and a self-hosted server you specify (e.g. your own Piper deployment). The first two never leave the device; the third connects only to your address.</p>
+
+      <h2>5. System backup and permissions</h2>
+      <p>Android Auto Backup may back up app data to your own Google account (encrypted by Google); the developer cannot access it. You can also export/import a JSON backup file manually — where it goes is entirely up to you.</p>
+      <table>
+        <tr><th>Permission</th><th>Purpose</th></tr>
+        <tr><td>Internet / network state</td><td>Connecting to the WebDAV/FTP/OPDS/AI/TTS servers you configure</td></tr>
+        <tr><td>Foreground service (media playback / data sync) &amp; wake lock</td><td>Keeping read-aloud playback alive with the screen off; showing generation progress and preventing interruption by the system</td></tr>
+        <tr><td>Notifications</td><td>Playback and generation progress notifications (optional)</td></tr>
+        <tr><td>Receive boot completed</td><td>Restoring your scheduled reminders after a reboot</td></tr>
+      </table>
+      <p class="sub">Kuro Reader does not request access to shared storage, location, contacts, phone, SMS, camera, or microphone. Book import goes through the system file picker — the app can only read files you explicitly select.</p>
+
+      <h2>6. No ads, no tracking, no selling</h2>
+      <p>The app contains no ad SDKs, analytics SDKs, or third-party trackers; fonts and other assets are bundled and self-hosted. We collect no data, so there is nothing to share with or sell to anyone.</p>
+
+      <h2>7. Children</h2>
+      <p>Kuro Reader is not directed at children and collects no age information. All content comes from the user's own imports; parents can apply system-level device restrictions.</p>
+
+      <h2>8. AI-generated content</h2>
+      <p>Knowledge artifacts are generated by AI from your own books and may contain errors or objectionable output. You can report AI content issues from the Knowledge page or Settings → About. The app has no public community for distributing AI content.</p>
+
+      <h2>9. Changes and contact</h2>
+      <p>Material changes will update the date on this page. Contact us via <a href="https://github.com/longchuanxie/same-idea/issues" style="color:#E53E3E">GitHub Issues</a>.</p>
+    </div>
+  </main>
+</body>
+</html>

@@ -2,6 +2,7 @@ import { renderHook, act } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 import { useSpeech, splitSpeechChunks, splitSpeechChunksWithOffsets } from '@/hooks/useSpeech'
+import { noteTtsChunkStarted, setTtsHeartbeatMissedHandler } from '@/services/tts/ttsNotification'
 import { useAppStore } from '@/stores/useAppStore'
 
 // 兜底/无 Web Speech 场景会落到神经网络引擎：测试内一律让 piper 动态导入失败
@@ -9,10 +10,17 @@ vi.mock('@mintplex-labs/piper-tts-web', () => {
   throw new Error('piper unavailable in test env')
 })
 
+// 原生看门狗心跳/恢复回调只测 useSpeech 的接线契约，通道行为由 ttsNotification.test 覆盖
+vi.mock('@/services/tts/ttsNotification', () => ({
+  noteTtsChunkStarted: vi.fn(),
+  setTtsHeartbeatMissedHandler: vi.fn(),
+}))
+
 
 class FakeUtterance {
   text: string;
   rate = 1;
+  pitch = 1;
   lang = '';
   onend: (() => void) | null = null;
   onerror: ((event: { error: string }) => void) | null = null;
@@ -34,6 +42,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal('speechSynthesis', synth);
   vi.stubGlobal('SpeechSynthesisUtterance', FakeUtterance);
+  useAppStore.getState().updateSettings({ ttsDialogueProsody: true });
 });
 
 afterEach(() => {
@@ -147,6 +156,85 @@ describe('useSpeech', () => {
   it('reports supported when speechSynthesis exists', () => {
     const { result } = renderHook(() => useSpeech());
     expect(result.current.supported).toBe(true);
+  });
+
+  it('每分块起播上报原生看门狗心跳，stop 拆卸恢复回调', () => {
+    const { result } = renderHook(() => useSpeech());
+    act(() => result.current.start('甲'.repeat(199) + '。乙丙。'));
+    expect(noteTtsChunkStarted).toHaveBeenCalledTimes(1);
+
+    act(() => finishCurrent());
+    expect(noteTtsChunkStarted).toHaveBeenCalledTimes(2);
+
+    // 恢复回调在 start 时挂载
+    expect(setTtsHeartbeatMissedHandler).toHaveBeenCalled();
+    const registered = vi.mocked(setTtsHeartbeatMissedHandler).mock.calls.at(-1)?.[0];
+    expect(typeof registered).toBe('function');
+
+    act(() => result.current.stop());
+    expect(vi.mocked(setTtsHeartbeatMissedHandler).mock.calls.at(-1)?.[0]).toBeNull();
+  });
+
+  it('心跳超时恢复回调重播当前分块（挂起链的注入踹活路径）', () => {
+    const { result } = renderHook(() => useSpeech());
+    const before = spoken.length;
+    act(() => result.current.start('甲'.repeat(199) + '。乙丙。'));
+    // 块 1 完成，进入块 2
+    act(() => finishCurrent());
+    expect(spoken).toHaveLength(before + 2);
+
+    const recover = vi.mocked(setTtsHeartbeatMissedHandler).mock.calls.at(-1)?.[0] as () => boolean;
+    // 模拟 Chromium 挂起后原生注入：调度链死在块 2 → 回调重播块 2
+    let alive = false as boolean;
+    act(() => { alive = recover(); });
+    expect(alive).toBe(true);
+    expect(spoken).toHaveLength(before + 3);
+    expect(spoken.at(-1)?.text).toBe('乙丙。');
+  });
+
+  it('暂停/已停态恢复回调返回 false，不重播', () => {
+    const { result } = renderHook(() => useSpeech());
+    act(() => result.current.start('第一句。第二句。'));
+    act(() => result.current.pause());
+    const recover = vi.mocked(setTtsHeartbeatMissedHandler).mock.calls.at(-1)?.[0] as () => boolean;
+    const before = spoken.length;
+    expect(recover()).toBe(false);
+    expect(spoken).toHaveLength(before);
+  });
+
+  it('对话块以略高音调朗读，旁白块默认音调（韵律区分）', () => {
+    const { result } = renderHook(() => useSpeech());
+    // 前块全引号对话、后块旁白
+    act(() => result.current.start('“今天天气真好。”他说。他走了出去。'));
+    expect(spoken[0].pitch).toBeGreaterThan(1);
+    act(() => finishCurrent());
+    expect(spoken[1].pitch).toBe(1);
+  });
+
+  it('关闭对话语调区分后全部按旁白音调', () => {
+    useAppStore.getState().updateSettings({ ttsDialogueProsody: false });
+    const { result } = renderHook(() => useSpeech());
+    act(() => result.current.start('“今天天气真好。”他说。'));
+    expect(spoken[0].pitch).toBe(1);
+  });
+
+  it('块尾省略号的戏剧停顿：延迟推进下一块', () => {
+    vi.useFakeTimers();
+    try {
+      const { result } = renderHook(() => useSpeech());
+      act(() => result.current.start('他欲言又止……他走了出去。'));
+      expect(spoken).toHaveLength(1);
+      // 省略号块播完：停顿窗口内不推进
+      act(() => finishCurrent());
+      expect(spoken).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(600));
+      expect(spoken).toHaveLength(2);
+      // 普通块播完立即推进（无停顿）
+      act(() => finishCurrent());
+      expect(spoken).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('start speaks the first chunk and marks speaking', () => {

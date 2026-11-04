@@ -14,6 +14,7 @@ import {
 } from '@/services/knowledge/generationQueue'
 import { runKnowledgeGeneration } from '@/services/knowledge/generationRunner'
 import { bookRepo } from '@/services/storage/bookRepo'
+import { generationTaskRepo, type GenerationTaskRecord } from '@/services/storage/generationTaskRepo'
 import { knowledgeRepo } from '@/services/storage/knowledgeRepo'
 import { useAppStore } from '@/stores/useAppStore'
 import { useLibraryStore } from '@/stores/useLibraryStore'
@@ -23,6 +24,7 @@ import type {
   KnowledgeArtifactType,
   KnowledgeGenerationOptions,
 } from '@/types'
+import { toast } from '@/utils/toast'
 
 /** 生成任务状态；无条目 = 空闲。queued = 已入队等待执行（可在任意页面取消） */
 export interface KnowledgeGenerationState {
@@ -263,8 +265,9 @@ export const useKnowledgeStore = create<KnowledgeState>()((set, get) => {
         return false
       }
 
-      // 通知权限（Android 13+）：首次生成时请求，未授权不拦生成
-      void requestGenerationNotificationPermission()
+      // 通知权限（Android 13+）：首次生成时请求，未授权不拦生成，
+      // 但要把后果说给用户听（通知栏看不到进度），不能静默咽下
+      void requestGenerationNotificationPermission((message) => toast(message))
 
       setGenerationState(key, { status: 'queued', done: 0, total: 0 })
       pendingBooks.set(key, book)
@@ -314,3 +317,33 @@ export const useKnowledgeStore = create<KnowledgeState>()((set, get) => {
     },
   }
 })
+
+/**
+ * 重启后的失败留档回显：队列启动刻意不自动续跑 failed（避免无感知重放
+ * 调用计费），但断点仍躺在库里等显式重试——失败必须对用户可见，
+ * 否则「上次没跑完」只存在于下一次手动生成的瞬间。幂等，App 启动时调用一次。
+ */
+export async function hydrateFailedGenerationStates(): Promise<void> {
+  let records: GenerationTaskRecord[] = []
+  try {
+    records = await generationTaskRepo.getAll()
+  } catch {
+    return
+  }
+  for (const record of records) {
+    if (record.status !== 'failed') continue
+    useKnowledgeStore.setState((state) => ({
+      generation: {
+        ...state.generation,
+        [record.id]: {
+          status: 'error',
+          done: record.done,
+          total: record.total,
+          error: record.error ?? t('上次生成没有跑完——点重试从断点继续'),
+        },
+      },
+    }))
+  }
+}
+
+void hydrateFailedGenerationStates()

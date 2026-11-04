@@ -1,7 +1,7 @@
 {
   "name": "kuro-reader",
   "private": true,
-  "version": "1.36.0",
+  "version": "1.37.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -27,6 +27,7 @@
     "@capacitor/local-notifications": "^8.3.1",
     "@capacitor/splash-screen": "^8.0.1",
     "@capacitor/status-bar": "^8.0.2",
+    "@huggingface/transformers": "^4.3.2",
     "@mintplex-labs/piper-tts-web": "^1.0.5",
     "axios": "^1.16.1",
     "clsx": "^2.1.1",

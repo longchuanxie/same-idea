@@ -8,7 +8,9 @@ import {
   _resetTtsNotificationForTesting,
   buildTtsPlaybackNotificationContent,
   clearTtsPlaybackNotification,
+  noteTtsChunkStarted,
   requestTtsPlaybackNotificationPermission,
+  setTtsHeartbeatMissedHandler,
   syncTtsPlaybackNotification,
 } from './ttsNotification';
 
@@ -16,6 +18,8 @@ vi.mock('@/plugins/TtsPlaybackKeepAlivePlugin', () => ({
   TtsPlaybackKeepAlive: {
     start: vi.fn().mockResolvedValue(undefined),
     update: vi.fn().mockResolvedValue(undefined),
+    heartbeat: vi.fn().mockResolvedValue(undefined),
+    stopHeartbeat: vi.fn().mockResolvedValue(undefined),
     stop: vi.fn().mockResolvedValue(undefined),
   },
 }));
@@ -37,6 +41,8 @@ vi.mock('@/utils/capacitor', () => ({
 
 const startMock = vi.mocked(TtsPlaybackKeepAlive.start);
 const updateMock = vi.mocked(TtsPlaybackKeepAlive.update);
+const heartbeatMock = vi.mocked(TtsPlaybackKeepAlive.heartbeat);
+const stopHeartbeatMock = vi.mocked(TtsPlaybackKeepAlive.stopHeartbeat);
 const stopMock = vi.mocked(TtsPlaybackKeepAlive.stop);
 const removeDeliveredMock = vi.mocked(LocalNotifications.removeDeliveredNotificationsById);
 const checkPermissionsMock = vi.mocked(LocalNotifications.checkPermissions);
@@ -48,6 +54,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   startMock.mockResolvedValue(undefined);
   updateMock.mockResolvedValue(undefined);
+  heartbeatMock.mockResolvedValue(undefined);
+  stopHeartbeatMock.mockResolvedValue(undefined);
   stopMock.mockResolvedValue(undefined);
   checkPermissionsMock.mockResolvedValue({ display: 'granted' });
   requestPermissionsMock.mockResolvedValue({ display: 'granted' });
@@ -215,5 +223,42 @@ describe('clearTtsPlaybackNotification', () => {
     isNativeMock.mockReturnValue(false);
     await clearTtsPlaybackNotification();
     expect(stopMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('播报心跳与看门狗恢复回调', () => {
+  it('noteTtsChunkStarted：原生平台上报 heartbeat，Web 平台空操作', async () => {
+    noteTtsChunkStarted();
+    expect(heartbeatMock).toHaveBeenCalledTimes(1);
+
+    isNativeMock.mockReturnValue(false);
+    noteTtsChunkStarted();
+    expect(heartbeatMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('恢复回调挂 window：返回 true（仍在播）不撤哨，返回 false 撤哨', async () => {
+    let alive = true;
+    setTtsHeartbeatMissedHandler(() => alive);
+    expect(typeof window.__kuroTtsHeartbeatMissed).toBe('function');
+
+    window.__kuroTtsHeartbeatMissed?.();
+    expect(stopHeartbeatMock).not.toHaveBeenCalled();
+
+    alive = false;
+    window.__kuroTtsHeartbeatMissed?.();
+    expect(stopHeartbeatMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('拆卸回调（null）即撤哨并清 window 入口', async () => {
+    setTtsHeartbeatMissedHandler(() => true);
+    setTtsHeartbeatMissedHandler(null);
+    expect(window.__kuroTtsHeartbeatMissed).toBeUndefined();
+    expect(stopHeartbeatMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('Web 平台注册不挂 window', () => {
+    isNativeMock.mockReturnValue(false);
+    setTtsHeartbeatMissedHandler(() => true);
+    expect(window.__kuroTtsHeartbeatMissed).toBeUndefined();
   });
 });

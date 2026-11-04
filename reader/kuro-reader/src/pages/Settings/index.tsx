@@ -9,6 +9,7 @@ import { ToggleSwitch } from '@/components/atoms/ToggleSwitch';
 import { ConfirmDialog } from '@/components/molecules/ConfirmDialog';
 import { GestureLock } from '@/components/organisms/GestureLock';
 import { COPY } from '@/constants/copy';
+import { AI_CONTENT_REPORT_URL, PRIVACY_POLICY_URL } from '@/constants/externalLinks';
 import { STORAGE_KEYS } from '@/constants/storage';
 import {
   LANGUAGE_LABELS,
@@ -1416,6 +1417,45 @@ export const SettingsPage: React.FC = () => {
                 >{t('导出使用数据')}</button>
               </div>
             </div>
+          </div>
+        </section>
+
+        <section>
+          <h2 className="font-label text-label-sm text-secondary uppercase tracking-widest mb-4 ml-2">{t('关于')}</h2>
+          <div className="bg-surface rounded-lg border border-outline-variant overflow-hidden">
+            {/* 应用内可达的隐私政策：Google Play 要求商店与应用内都提供入口 */}
+            <a
+              className="flex items-center gap-4 p-6 bg-surface-container-lowest active:bg-surface-container"
+              href={PRIVACY_POLICY_URL}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <div className="icon-tile shrink-0">
+                <span className="material-symbols-outlined">policy</span>
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="font-display text-headline-xs text-on-surface">{t('隐私政策')}</h3>
+                <p className="font-body text-body-xs text-on-surface-variant mt-1">{t('本地优先阅读器：书籍与手记只存在你的设备上，开发者不收集任何数据')}</p>
+              </div>
+              <span className="material-symbols-outlined text-icon-md text-on-surface-variant shrink-0">open_in_new</span>
+            </a>
+            <div className="border-t border-outline-variant" />
+            {/* AI 生成内容反馈通道：Google Play「AI-generated content」政策要求 */}
+            <a
+              className="flex items-center gap-4 p-6 bg-surface-container-lowest active:bg-surface-container"
+              href={AI_CONTENT_REPORT_URL}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <div className="icon-tile shrink-0">
+                <span className="material-symbols-outlined">flag</span>
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="font-display text-headline-xs text-on-surface">{t('报告 AI 生成内容')}</h3>
+                <p className="font-body text-body-xs text-on-surface-variant mt-1">{t('知识库 AI 产物有问题或令人不适？点此向我们反馈')}</p>
+              </div>
+              <span className="material-symbols-outlined text-icon-md text-on-surface-variant shrink-0">open_in_new</span>
+            </a>
           </div>
         </section>
       </div>

@@ -18,7 +18,8 @@ import { ROUTES, bookDetailPath, knowledgeSourcePath, settingsPath } from '@/con
 import { useHistoryBack } from '@/hooks/useHistoryBack'
 import { t } from '@/i18n';
 import { isProviderConfigured } from '@/services/ai/aiClient'
-import { getKnowledgeTask } from '@/services/ai/knowledgeTasks'
+import { knowledgeTaskLabel } from '@/services/ai/knowledgeTaskLabels'
+import { getKnowledgeTask, regenerateOptionsFor } from '@/services/ai/knowledgeTasks'
 import { recordUsageSignal } from '@/services/telemetry/usageSignals'
 import { useAppStore } from '@/stores/useAppStore'
 import { useKnowledgeStore } from '@/stores/useKnowledgeStore'
@@ -213,6 +214,19 @@ export const KnowledgePage: React.FC = () => {
   /** 人物出现章节 chips（至多展示 6 个，多余折叠计数） */
   const selectedNodeChapterList = useMemo(() => selectedNode?.chapters ?? [], [selectedNode])
 
+  const generationState = book && artifact ? generation[`${book.id}:${artifact.type}`] : undefined
+  const isRunning = generationState?.status === 'running'
+  const isQueued = generationState?.status === 'queued'
+
+  // 生成接管期间退出修订并收起选中卡：排队中的重生成一样会盖掉此刻的修订，
+  // 让用户在「改这份」与「换新的」之间无歧义
+  useEffect(() => {
+    if (isRunning || isQueued) {
+      setRevising(false)
+      setSelectedNodeId(null)
+    }
+  }, [isRunning, isQueued])
+
   if (!book || !artifact) {
     return (
       <div className="paper-texture min-h-screen flex items-center justify-center">
@@ -226,9 +240,6 @@ export const KnowledgePage: React.FC = () => {
   }
 
   const task = getKnowledgeTask(artifact.type)
-  const generationState = generation[`${book.id}:${artifact.type}`]
-  const isRunning = generationState?.status === 'running'
-  const isQueued = generationState?.status === 'queued'
   const aiReady = isProviderConfigured({
     baseUrl: settings.knowledgeAiUrl,
     apiKey: settings.knowledgeAiKey,
@@ -245,10 +256,9 @@ export const KnowledgePage: React.FC = () => {
     setSelectedNodeId(null)
     setRevising(false)
     // 沿用生成时圈定的章节范围：范围件（第30-60章的总结/图谱）重生成仍是原范围，
-    // 不悄悄升级成全书——既符合预期也省 token
-    const regenerateOptions = artifact.meta?.scope ? { scope: artifact.meta.scope } : undefined
-    const ok = await generateArtifact(book, artifact.type, regenerateOptions)
-    if (ok) toast(t('{{label}}已重新生成', { label: task.label }))
+    // 不悄悄升级成全书——既符合预期也省 token（与任务卡 ↻ 同一真源）
+    const ok = await generateArtifact(book, artifact.type, regenerateOptionsFor(artifact))
+    if (ok) toast(t('{{label}}已重新生成', { label: knowledgeTaskLabel(task.type) }))
   }
 
   const handleRegenerate = async () => {
@@ -503,12 +513,16 @@ export const KnowledgePage: React.FC = () => {
             <span className="material-symbols-outlined text-icon-sm" style={{ fontVariationSettings: "'FILL' 1" }}>
               {task.icon}
             </span>
-            {task.label} ·{' '}
+            {knowledgeTaskLabel(task.type)} ·{' '}
             {artifact.meta?.bookChapterCount != null && artifact.meta.chapterCount < artifact.meta.bookChapterCount
-              ? t('已分析 {{arg1}}/{{arg2}} 章', { arg1: artifact.meta.chapterCount, arg2: artifact.meta.bookChapterCount })
-              : t('覆盖 {{arg1}} 章', { arg1: artifact.meta?.chapterCount ?? '—' })}
+              ? (book.format === 'pdf'
+                  ? t('已分析 {{arg1}}/{{arg2}} 页', { arg1: artifact.meta.chapterCount, arg2: artifact.meta.bookChapterCount })
+                  : t('已分析 {{arg1}}/{{arg2}} 章', { arg1: artifact.meta.chapterCount, arg2: artifact.meta.bookChapterCount }))
+              : (book.format === 'pdf'
+                  ? t('覆盖 {{arg1}} 页', { arg1: artifact.meta?.chapterCount ?? '—' })
+                  : t('覆盖 {{arg1}} 章', { arg1: artifact.meta?.chapterCount ?? '—' }))}
             {artifact.meta?.scope && (
-              <span>{t('（第')}{(artifact.meta.scope.from ?? 0) + 1}-{(artifact.meta.scope.to ?? 0) + 1}{t('章）')}</span>
+              <span>{t('（第')}{(artifact.meta.scope.from ?? 0) + 1}-{(artifact.meta.scope.to ?? 0) + 1}{book.format === 'pdf' ? t('页）') : t('章）')}</span>
             )}
             {artifact.meta?.detail === 'core' && <span>{t('· 核心版')}</span>}
             {artifact.meta?.detail === 'rich' && <span>{t('· 详尽版')}</span>}
@@ -524,8 +538,8 @@ export const KnowledgePage: React.FC = () => {
             </div>
           )}
 
-        {/* 修订模式开关：AI 写错的地方自己修 */}
-        {!isRunning && (
+        {/* 修订模式开关：AI 写错的地方自己修（生成/排队接管期间收起——重生成会盖掉修订） */}
+        {!isRunning && !isQueued && (
           <div className="mb-3 flex items-center justify-between gap-3">
             {revising ? (
               <p className="font-label text-label-sm text-seal-deep">{COPY.knowledgeEdit.reviseHint}</p>

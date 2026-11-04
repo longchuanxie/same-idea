@@ -3,6 +3,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { t } from '@/i18n';
 import { isNeuralSupported, resolveEngine, type TtsEngineConfig } from '@/services/tts/engineSelector';
 import { isNativeTtsAvailable } from '@/services/tts/nativeTtsEngine';
+import {
+  annotateProsody,
+  countQuotedChars,
+  DIALOGUE_RATIO_THRESHOLD,
+  isDialogueText,
+  PAUSE_TAIL_PATTERN,
+  type QuoteState,
+} from '@/services/tts/prosody';
+import { setSupertonicVoice } from '@/services/tts/supertonicEngine';
+import { noteTtsChunkStarted, setTtsHeartbeatMissedHandler } from '@/services/tts/ttsNotification';
 import { TtsCancelledError, TtsUnavailableError, type TtsEngine } from '@/services/tts/types';
 import { isWebSpeechSupported } from '@/services/tts/webSpeechEngine';
 import { useAppStore } from '@/stores/useAppStore';
@@ -12,21 +22,29 @@ const CHUNK_MAX_LENGTH = 200;
 /** 倍速档位（数值即业务语义，豁免魔数检查） */
 // eslint-disable-next-line no-magic-numbers
 const RATES = [1, 1.25, 1.5, 2];
-/** 句末标点：分块切分边界 */
-const SENTENCE_END_PATTERN = /[。！？!?；;]/g;
+/** 韵律边界（分块切分）：句末标点 + 省略号/破折号——停顿点即断句点，
+ *  省略号句独立成块，块尾停顿特征（prosody）才能落到块边界上 */
+const SENTENCE_END_PATTERN = /[。！？!?；;]|……|——/g;
 /** 播报语言 */
 const SPEECH_LANG = 'zh-CN';
 /** 系统/设备类引擎起播看门狗：窗口内未收到 onStart 即判引擎哑火（部分内核对象存在却永不发声） */
 const VOICE_START_WATCHDOG_MS = 8000;
+/** 对话块的略高音调（听书朗读习惯：对话提亮、旁白沉稳；引擎侧为倍率） */
+const DIALOGUE_PITCH = 1.2;
 
-/** 带原文偏移的语音分块：text 恒等于 sourceText.slice(start, end) */
+/** 带原文偏移的语音分块：text 恒等于 sourceText.slice(start, end)。
+ *  dialogue/pauseAfterMs 为韵律标注（annotateProsody 产物），未标注视为旁白/无停顿 */
 export interface SpeechChunk {
   text: string;
   start: number;
   end: number;
+  dialogue?: boolean;
+  pauseAfterMs?: number;
 }
 
-/** 在单段文本（无硬边界）上按句边界切分并合并为不超过上限的分块，偏移相对段首 */
+/** 在单段文本（无硬边界）上按句边界切分并合并为不超过上限的分块，偏移相对段首。
+ *  合并约束：①块尾省略号/破折号收口（停顿特征不埋进块中）；②对话句与旁白句
+ *  不混块（块级音调区分的前提；句级引号状态沿段内推进） */
 function splitSegmentWithOffsets(text: string, maxLength: number): SpeechChunk[] {
   const boundaries: number[] = [];
   SENTENCE_END_PATTERN.lastIndex = 0;
@@ -37,12 +55,15 @@ function splitSegmentWithOffsets(text: string, maxLength: number): SpeechChunk[]
   boundaries.push(text.length);
 
   const chunks: SpeechChunk[] = [];
+  const quoteState: QuoteState = { depth: 0, straight: false };
   let cursor = 0;
   for (const boundary of boundaries) {
     if (boundary <= cursor) continue;
+    const sentence = text.slice(cursor, boundary);
     const sentenceLength = boundary - cursor;
     if (sentenceLength > maxLength) {
-      // 超长句硬切：均分为不超过上限的连续片
+      // 超长句硬切：均分为不超过上限的连续片（引号状态先按整句推进，硬片不作句级判定）
+      countQuotedChars(sentence, quoteState);
       for (let start = cursor; start < boundary; start += maxLength) {
         const end = Math.min(start + maxLength, boundary);
         chunks.push({ text: text.slice(start, end), start, end });
@@ -50,12 +71,17 @@ function splitSegmentWithOffsets(text: string, maxLength: number): SpeechChunk[]
       cursor = boundary;
       continue;
     }
+    const sentenceDialogue = isDialogueText(sentence, quoteState);
     const last = chunks[chunks.length - 1];
-    if (last && last.text.length + sentenceLength <= maxLength) {
+    // 戏剧停顿收口 + 对话/旁白不混块
+    const lastSealedByPause = last != null && PAUSE_TAIL_PATTERN.test(last.text);
+    const lastIsDialogue = last != null && last.text.length > 0
+      && countQuotedChars(last.text, { depth: 0, straight: false }) / last.text.length >= DIALOGUE_RATIO_THRESHOLD;
+    if (last && !lastSealedByPause && lastIsDialogue === sentenceDialogue && last.text.length + sentenceLength <= maxLength) {
       // 与前一分块合并（分块在原文上天然相邻，偏移直接延展）
       chunks[chunks.length - 1] = { text: text.slice(last.start, boundary), start: last.start, end: boundary };
     } else {
-      chunks.push({ text: text.slice(cursor, boundary), start: cursor, end: boundary });
+      chunks.push({ text: sentence, start: cursor, end: boundary });
     }
     cursor = boundary;
   }
@@ -91,7 +117,8 @@ export function splitSpeechChunksWithOffsets(
   for (const chunk of splitSegmentWithOffsets(text.slice(segmentStart), maxLength)) {
     chunks.push({ text: chunk.text, start: segmentStart + chunk.start, end: segmentStart + chunk.end });
   }
-  return chunks.filter((chunk) => chunk.text.trim());
+  // 韵律标注（对话/停顿）必须在切分出口做：引号开闭状态要沿原文顺序跨块跟踪
+  return annotateProsody(chunks.filter((chunk) => chunk.text.trim()));
 }
 
 /** 兼容导出：仅需要分块文本时的旧接口 */
@@ -141,6 +168,7 @@ export function useSpeech(
   const ttsServerUrl = useAppStore((state) => state.settings.ttsServerUrl);
   const ttsServerModel = useAppStore((state) => state.settings.ttsServerModel);
   const ttsServerVoice = useAppStore((state) => state.settings.ttsServerVoice);
+  const ttsSupertonicVoice = useAppStore((state) => state.settings.ttsSupertonicVoice);
 
   // 神经网络引擎在任何浏览器可用：无 Web Speech 的环境也视为支持（auto 链会落到神经网络）
   const supported = isWebSpeechSupported() || isNativeTtsAvailable() || isNeuralSupported();
@@ -163,6 +191,8 @@ export function useSpeech(
   const pausedRef = useRef(false);
   /** 系统/设备类引擎的起播看门狗定时器 */
   const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 块尾戏剧停顿（省略号/破折号）的延迟推进定时器 */
+  const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 神经网络兜底每会话至多一次，防失败引擎与兜底引擎互相拉扯 */
   const fallbackTriedRef = useRef(false);
   /** 暂停期间调过倍速：resume 时以新倍速重播当前块 */
@@ -191,6 +221,11 @@ export function useSpeech(
     if (watchdogRef.current != null) {
       clearTimeout(watchdogRef.current);
       watchdogRef.current = null;
+    }
+    // 停顿延迟推进同属「旧会话的挂起回调」：换代/停止路径与本看门狗完全同站点，一并清
+    if (pauseTimerRef.current != null) {
+      clearTimeout(pauseTimerRef.current);
+      pauseTimerRef.current = null;
     }
   }, []);
 
@@ -234,6 +269,9 @@ export function useSpeech(
       end: baseOffsetRef.current + chunk.end,
     });
     setSynthesizing(true);
+    // 原生看门狗心跳：锁屏数分钟后 Chromium 挂起 WebView 任务队列，分块链死在
+    // 半途（服务/wakelock 健在）；每块起播上报，超时由原生注入恢复回调踹活调度
+    noteTtsChunkStarted();
     clearVoiceWatchdog();
     // 系统/设备类引擎起播无声（部分内核对象存在却永不回调）时兜底换引擎，避免听书卡死转圈
     if (engine?.id === 'system' || engine?.id === 'native') {
@@ -244,13 +282,28 @@ export function useSpeech(
         haltWithError(t('「{{label}}」长时间无响应，请换用其他发音引擎', { label: engine.label }));
       }, VOICE_START_WATCHDOG_MS);
     }
-    engine?.speak(chunk.text, { rate: rateRef.current, lang: SPEECH_LANG }, {
+    engine?.speak(chunk.text, {
+      rate: rateRef.current,
+      lang: SPEECH_LANG,
+      // 对话块略高音调（设置实时读：播放中开关立即生效，不重建 speakNext）
+      pitch: chunk.dialogue && useAppStore.getState().settings.ttsDialogueProsody ? DIALOGUE_PITCH : undefined,
+    }, {
       onStart: clearVoiceWatchdog,
       onDone: () => {
         if (sessionRef.current !== session) return;
         clearVoiceWatchdog();
         indexRef.current += 1;
         setSynthesizing(false);
+        // 块尾省略号/破折号的呼吸停顿：还原文气（引擎无关），停顿后照常推进
+        const pauseFor = chunk.pauseAfterMs ?? 0;
+        if (pauseFor > 0) {
+          pauseTimerRef.current = setTimeout(() => {
+            pauseTimerRef.current = null;
+            if (sessionRef.current !== session) return;
+            speakNext();
+          }, pauseFor);
+          return;
+        }
         speakNext();
       },
       onError: (error) => {
@@ -279,6 +332,7 @@ export function useSpeech(
       if (!supported) return;
       sessionRef.current += 1;
       fallbackTriedRef.current = false;
+      setSupertonicVoice(ttsSupertonicVoice);
       const engine = resolveEngine({
         engine: ttsEngineSetting,
         serverUrl: ttsServerUrl,
@@ -303,14 +357,25 @@ export function useSpeech(
       pausedRef.current = false;
       setSpeaking(true);
       setPaused(false);
+      // 原生看门狗超时注入的恢复回调：会话令牌换代拦下挂起中的旧回调，取消
+      // 挂死的引擎调用，从当前分块重播（调度链被 Chromium 挂起的标准恢复路径）；
+      // 暂停/已停态返回 false 让原生撤看门狗（暂停过夜不空转注入）
+      setTtsHeartbeatMissedHandler(() => {
+        if (!speakingRef.current || pausedRef.current) return false;
+        sessionRef.current += 1;
+        engineRef.current?.cancel();
+        speakNext();
+        return true;
+      });
       speakNext();
     },
-    [supported, ttsEngineSetting, ttsServerUrl, ttsServerModel, ttsServerVoice, speakNext]
+    [supported, ttsEngineSetting, ttsServerUrl, ttsServerModel, ttsServerVoice, ttsSupertonicVoice, speakNext]
   );
 
   const stop = useCallback(() => {
     if (!supported) return;
     sessionRef.current += 1;
+    setTtsHeartbeatMissedHandler(null);
     engineRef.current?.cancel();
     clearVoiceWatchdog();
     speakingRef.current = false;
@@ -335,6 +400,9 @@ export function useSpeech(
     if (!supported || !pausedRef.current) return;
     pausedRef.current = false;
     setPaused(false);
+    // 恢复即重新武装看门狗心跳：暂停期回调已让原生撤哨，而普通 resume
+    // 不经 speakNext，锁屏挂起后的断链兜底不能留空窗
+    noteTtsChunkStarted();
     if (pendingRateRestartRef.current) {
       // 暂停期间调过倍速：以新倍速重播当前块（原生引擎 resume 本就会从头重播，
       // 显式重建还能让 blob 引擎的旧倍速音频不再续播）
@@ -378,8 +446,21 @@ export function useSpeech(
     serverModel: ttsServerModel,
     serverVoice: ttsServerVoice,
   };
+  /** Supertonic 音色切换检测（配置 effect 内比对，播放中热切） */
+  const prevSupertonicVoiceRef = useRef(ttsSupertonicVoice);
   useEffect(() => {
     if (!speakingRef.current) return;
+    // Supertonic 音色热切换：换 embedding 不换引擎实例，取消当前块以新音色续播
+    if (ttsSupertonicVoice !== prevSupertonicVoiceRef.current) {
+      prevSupertonicVoiceRef.current = ttsSupertonicVoice;
+      setSupertonicVoice(ttsSupertonicVoice);
+      if (engineRef.current?.id === 'supertonic') {
+        sessionRef.current += 1;
+        engineRef.current.cancel();
+        speakNext();
+        return;
+      }
+    }
     const engine = resolveEngine(ttsConfigRef.current);
     if (engine.id === engineRef.current?.id && engine.id !== 'server') return;
     sessionRef.current += 1;
@@ -391,11 +472,12 @@ export function useSpeech(
     pausedRef.current = false;
     setPaused(false);
     speakNext();
-  }, [ttsEngineSetting, ttsServerUrl, ttsServerModel, ttsServerVoice, speakNext]);
+  }, [ttsEngineSetting, ttsServerUrl, ttsServerModel, ttsServerVoice, ttsSupertonicVoice, speakNext]);
 
   // 卸载时停止播报，避免离开阅读器后仍在朗读
   useEffect(() => {
     return () => {
+      setTtsHeartbeatMissedHandler(null);
       engineRef.current?.dispose();
       if ('speechSynthesis' in window) {
         window.speechSynthesis.cancel();
@@ -403,6 +485,10 @@ export function useSpeech(
       if (watchdogRef.current != null) {
         clearTimeout(watchdogRef.current);
         watchdogRef.current = null;
+      }
+      if (pauseTimerRef.current != null) {
+        clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = null;
       }
     };
   }, []);

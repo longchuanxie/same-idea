@@ -6,6 +6,7 @@ import { TEXT_READER_FONT_OPTIONS } from '@/constants/textReaderFonts';
 import { t } from '@/i18n';
 import { isNativeTtsAvailable } from '@/services/tts/nativeTtsEngine';
 import { PROGRESS_INDETERMINATE } from '@/services/tts/piperEngine';
+import { SUPERTONIC_PROGRESS_INITIALIZING, SUPERTONIC_VOICE_IDS } from '@/services/tts/supertonicEngine';
 import type { PaperType, TextFontFamily, TextAlign, TextLayoutMode, TextReadingMode, TtsEngineOption } from '@/types';
 import { cn } from '@/utils/cn';
 import { getAllPaperTypes } from '@/utils/paperTexture';
@@ -58,6 +59,14 @@ export interface TextReaderBottomBarProps {
   ttsServerUrl: string;
   ttsServerModel: string;
   ttsServerVoice: string;
+  /** Supertonic 音色（F1-F5/M1-M5，试验档） */
+  ttsSupertonicVoice: string;
+  onSupertonicVoiceChange: (voice: string) => void;
+  /** Supertonic 模型下载/初始化状态（null = 空闲；percent -2 = 初始化中） */
+  supertonicDownload?: { percent: number; done: number; total: number } | null;
+  /** 对话语调区分（引号内对话略高音调） */
+  ttsDialogueProsody: boolean;
+  onTtsDialogueProsodyToggle: () => void;
   /** 神经网络音色包下载进度（null = 没有下载在进行） */
   neuralDownloadPercent?: number | null;
   onTtsEngineChange: (engine: TtsEngineOption) => void;
@@ -98,6 +107,7 @@ const TTS_ENGINE_OPTIONS: TtsEngineOptionView[] = [
   ...(IS_NATIVE_PLATFORM ? [{ option: 'native' as const, label: t('系统语音'), icon: 'volume_up' }] : []),
   { option: 'system', label: t('浏览器语音'), icon: 'record_voice_over', unavailable: IS_NATIVE_PLATFORM },
   { option: 'neural', label: t('神经网络'), icon: 'graphic_eq' },
+  { option: 'supertonic', label: t('Supertonic 语音'), icon: 'neurology' },
   { option: 'server', label: t('自定义服务'), icon: 'dns' },
 ];
 
@@ -150,6 +160,11 @@ export const TextReaderBottomBar: React.FC<TextReaderBottomBarProps> = ({
   ttsServerUrl,
   ttsServerModel,
   ttsServerVoice,
+  ttsSupertonicVoice,
+  onSupertonicVoiceChange,
+  supertonicDownload = null,
+  ttsDialogueProsody,
+  onTtsDialogueProsodyToggle,
   neuralDownloadPercent = null,
   onTtsEngineChange,
   onTtsServerFieldChange,
@@ -607,14 +622,72 @@ export const TextReaderBottomBar: React.FC<TextReaderBottomBarProps> = ({
             {engineHint && (
               <p className="font-body text-body-sm text-on-surface-variant mt-3">{engineHint}</p>
             )}
+            {/* 对话语调区分：本地文本层韵律（引擎 chip 下方即时生效） */}
+            <div className="flex items-center justify-between mt-3 pt-3 border-t border-outline-variant/50">
+              <div className="flex items-center gap-3">
+                <span className="material-symbols-outlined text-on-surface-variant">theater_comedy</span>
+                <div>
+                  <p className="font-label text-label-md text-on-surface">{t('对话语调区分')}</p>
+                  <p className="font-body text-body-sm text-on-surface-variant">
+                    {ttsDialogueProsody ? t('对话以略高音调朗读') : t('全部按旁白语调朗读')}
+                  </p>
+                </div>
+              </div>
+              <ToggleSwitch
+                checked={ttsDialogueProsody}
+                ariaLabel={t('对话语调区分')}
+                onChange={onTtsDialogueProsodyToggle}
+              />
+            </div>
             {ttsEngine === 'neural' && (
               <p className="font-body text-body-sm text-on-surface-variant mt-3">
                 {neuralDownloadPercent != null
                   ? neuralDownloadPercent === PROGRESS_INDETERMINATE
                     ? t('音色包下载中，完成后自动离线可用。')
-                    : t('音色包下载中 {{neuralDownloadPercent}}%，完成后自动离线可用。', { neuralDownloadPercent: neuralDownloadPercent })
+                    : t('音色包下载中 {{neuralDownloadPercent}}%，完成后自动离线可用。', { neuralDownloadPercent })
                   : t('离线神经网络中文语音（huayan）。首次使用需下载约 60-80MB 音色包，仅下载一次。')}
               </p>
+            )}
+            {ttsEngine === 'supertonic' && (
+              <>
+                {supertonicDownload != null && (
+                  <p className="font-body text-body-sm text-on-surface-variant mt-3">
+                    {supertonicDownload.percent === SUPERTONIC_PROGRESS_INITIALIZING
+                      ? t('模型下载完成，正在初始化（首次约需数分钟，请保持页面打开）')
+                      : t('模型下载中 {{done}}/{{total}} 个文件，完成后自动离线可用。', { done: supertonicDownload.done, total: supertonicDownload.total })}
+                  </p>
+                )}
+                {/* 音色组：F 女声 / M 男声，点选即时切换（播放中从当前块生效） */}
+                <div className="mt-3 space-y-2">
+                  {(['F', 'M'] as const).map((group) => (
+                    <div key={group} className="flex items-center gap-2">
+                      <span className="font-label text-label-sm text-on-surface-variant w-6">
+                        {group === 'F' ? t('女声') : t('男声')}
+                      </span>
+                      <div className="flex gap-1.5">
+                        {SUPERTONIC_VOICE_IDS.filter((v) => v.startsWith(group)).map((voice) => (
+                          <button
+                            key={voice}
+                            className={cn(
+                              'px-2.5 py-1.5 rounded-lg border font-label text-label-sm transition-colors',
+                              ttsSupertonicVoice === voice
+                                ? 'option-active'
+                                : 'bg-surface-container-high text-on-surface-variant border-outline-variant hover:border-primary/50'
+                            )}
+                            aria-pressed={ttsSupertonicVoice === voice}
+                            onClick={() => onSupertonicVoiceChange(voice)}
+                          >
+                            {voice}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <p className="font-body text-body-sm text-on-surface-variant mt-2">
+                  {t('试验中的高保真神经语音（本地离线推理）。首次使用需下载约 260MB 模型。')}
+                </p>
+              </>
             )}
             {ttsEngine === 'server' && (
               <div className="mt-3 space-y-2">

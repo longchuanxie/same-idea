@@ -65,6 +65,7 @@ import { vocabRepo, vocabEntryId } from '@/services/storage/vocabRepo';
 import { recordUsageSignal } from '@/services/telemetry/usageSignals';
 import { loadTextContentDetailed, resolveTextChapterIndex, type TextChapter } from '@/services/textContent';
 import { isPiperDownloading, normalizePiperDownloadPercent, piperModelStored, preloadPiperModel, PROGRESS_INDETERMINATE, subscribePiperDownloadProgress } from '@/services/tts/piperEngine';
+import { isSupertonicDownloading, isSupertonicModelReady, subscribeSupertonicDownloadProgress, warmSupertonicModel } from '@/services/tts/supertonicEngine';
 import {
   clearTtsPlaybackNotification,
   requestTtsPlaybackNotificationPermission,
@@ -72,7 +73,7 @@ import {
 } from '@/services/tts/ttsNotification';
 import { useAppStore } from '@/stores/useAppStore';
 import { useLibraryStore } from '@/stores/useLibraryStore';
-import type { Bookmark, Annotation, AnnotationStyle, TtsEngineOption, VocabEntry } from '@/types';
+import type { Bookmark, Annotation, AnnotationStyle, TtsEngineOption, UserSettings, VocabEntry } from '@/types';
 import { computeAnnotationAnchor, resolveAnnotationOffsets } from '@/utils/annotationAnchor';
 import { getAnnotationPresentation } from '@/utils/annotationHighlight';
 import { copyTextToClipboard } from '@/utils/clipboard';
@@ -1196,12 +1197,21 @@ export const TextReaderPage: React.FC = () => {
     void clearTtsPlaybackNotification();
   }, []);
 
-  // 听书引擎切换:神经网络首次启用前确认音色包下载体积
+  // 听书引擎切换:神经网络/Supertonic 首次启用前确认模型下载体积
   const [pendingNeuralConfirm, setPendingNeuralConfirm] = useState(false);
+  const [pendingSupertonicConfirm, setPendingSupertonicConfirm] = useState(false);
   // 音色包下载进度（null = 没有下载在进行；引擎层去重并发下载并广播进度）
   const [neuralDownloadPercent, setNeuralDownloadPercent] = useState<number | null>(null);
+  /** Supertonic 下载/初始化状态：null=空闲，-2=初始化中，-3=文件计数不可用，0-99=下载中，100=就绪 */
+  const [supertonicDownload, setSupertonicDownload] = useState<{ percent: number; done: number; total: number } | null>(null);
   useEffect(
     () => subscribePiperDownloadProgress((percent) => setNeuralDownloadPercent(normalizePiperDownloadPercent(percent))),
+    []
+  );
+  useEffect(
+    () => subscribeSupertonicDownloadProgress((percent, detail) => {
+      setSupertonicDownload(percent >= 0 && percent !== 100 ? { percent, done: detail?.done ?? 0, total: detail?.total ?? 0 } : null);
+    }),
     []
   );
   const handleTtsEngineChange = useCallback(async (engine: TtsEngineOption) => {
@@ -1216,12 +1226,31 @@ export const TextReaderPage: React.FC = () => {
       setPendingNeuralConfirm(true);
       return;
     }
+    if (engine === 'supertonic' && !dismissed && !(await isSupertonicModelReady())) {
+      if (isSupertonicDownloading()) {
+        useAppStore.getState().updateSettings({ ttsEngine: engine });
+        return;
+      }
+      setPendingSupertonicConfirm(true);
+      return;
+    }
     useAppStore.getState().updateSettings({ ttsEngine: engine });
   }, []);
   const handleTtsServerFieldChange = useCallback((field: 'url' | 'model' | 'voice', value: string) => {
     useAppStore.getState().updateSettings(
       field === 'url' ? { ttsServerUrl: value } : field === 'model' ? { ttsServerModel: value } : { ttsServerVoice: value }
     );
+  }, []);
+
+  // 对话语调区分：全局设置即时开关（speakNext 每块实时读，播放中切换立即生效）
+  const handleTtsDialogueProsodyToggle = useCallback(() => {
+    const next = !useAppStore.getState().settings.ttsDialogueProsody;
+    useAppStore.getState().updateSettings({ ttsDialogueProsody: next });
+  }, []);
+
+  // Supertonic 音色切换：即时生效（useSpeech 的配置 effect 检测到变化后以新音色续播当前块）
+  const handleSupertonicVoiceChange = useCallback((voice: string) => {
+    useAppStore.getState().updateSettings({ ttsSupertonicVoice: voice as UserSettings['ttsSupertonicVoice'] });
   }, []);
 
   // 听书期间挂起匀速自动滚动（跟滚改由高亮驱动，两套滚动并存会互相打断产生抖动），退出听书恢复原状态
@@ -3442,6 +3471,11 @@ export const TextReaderPage: React.FC = () => {
           ttsServerUrl={settings.ttsServerUrl}
           ttsServerModel={settings.ttsServerModel}
           ttsServerVoice={settings.ttsServerVoice}
+          ttsSupertonicVoice={settings.ttsSupertonicVoice}
+          onSupertonicVoiceChange={handleSupertonicVoiceChange}
+          supertonicDownload={supertonicDownload}
+          ttsDialogueProsody={settings.ttsDialogueProsody}
+          onTtsDialogueProsodyToggle={handleTtsDialogueProsodyToggle}
           onTtsEngineChange={handleTtsEngineChange}
           onTtsServerFieldChange={handleTtsServerFieldChange}
           onClose={() => setIsBottomBarVisible(false)}
@@ -3476,6 +3510,26 @@ export const TextReaderPage: React.FC = () => {
         }}
         onCancel={() => {
           setPendingNeuralConfirm(false);
+          useAppStore.getState().updateSettings({ ttsModelPromptDismissed: true });
+        }}
+      />
+
+      {/* Supertonic 模型首次下载确认（试验档：262MB，真机验收期） */}
+      <ConfirmDialog
+        isOpen={pendingSupertonicConfirm}
+        title={t('下载 Supertonic 语音模型')}
+        message={t('Supertonic 为试验中的高保真神经语音，需先下载约 260MB 模型（仅一次，之后离线可用）。是否继续？')}
+        confirmLabel={t('下载并启用')}
+        onConfirm={() => {
+          setPendingSupertonicConfirm(false);
+          useAppStore.getState().updateSettings({ ttsEngine: 'supertonic' });
+          showToast(t('正在后台下载 Supertonic 模型，期间朗读先走当前引擎'));
+          void warmSupertonicModel()
+            .then(() => showToast(t('Supertonic 模型已就绪')))
+            .catch(() => showToast(t('Supertonic 模型下载失败，将在下次启用时自动重试')));
+        }}
+        onCancel={() => {
+          setPendingSupertonicConfirm(false);
           useAppStore.getState().updateSettings({ ttsModelPromptDismissed: true });
         }}
       />

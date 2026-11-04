@@ -12,7 +12,9 @@ import type {
   ContentKind,
   GlossaryData,
   GraphDetailLevel,
+  KnowledgeArtifact,
   KnowledgeArtifactType,
+  KnowledgeGenerationOptions,
   MindmapNodeData,
   PaperBriefData,
   StoryBeatsData,
@@ -462,6 +464,17 @@ export const KNOWLEDGE_TASKS: Record<KnowledgeArtifactType, KnowledgeTask> = {
 
 export function getKnowledgeTask(type: KnowledgeArtifactType): KnowledgeTask {
   return KNOWLEDGE_TASKS[type]
+}
+
+/**
+ * 重新生成时沿用的选项（任务卡 ↻ 与查看器「重新生成」的唯一真源）：
+ * 范围件仍是原范围——不悄悄升级成全书，既符合预期也省 token；
+ * 全书件不带选项（增量/详细度不在重生成路径上复用，需要时走 tune）。
+ */
+export function regenerateOptionsFor(
+  artifact: Pick<KnowledgeArtifact, 'meta'> | undefined
+): KnowledgeGenerationOptions | undefined {
+  return artifact?.meta?.scope ? { scope: artifact.meta.scope } : undefined
 }
 
 /** 某内容视角下可生成的任务（学术书不摆人物图谱，小说书不摆术语卡） */

@@ -11,7 +11,8 @@ export const PIPER_VOICE_ID = 'zh_CN-huayan-medium';
 const MODEL_REPO = 'diffusionstudio/piper-voices';
 /** 模型文件源顺序：HF 直连（官方 CDN 固定 CORS，部分网络不可达）→ hf-mirror（国内可达，
  *  但其 /resolve 的 307 在 Chromium cors 模式下复检必败——实测，需经 revision API 走
- *  /api/resolve-cache 直出） */
+ *  /api/resolve-cache 直出）→ ModelScope 魔搭（纯国内链路，hf-mirror 的 CDN 对 Android
+ *  原生栈偶发 TLS 链验证失败时的兜底——实测） */
 const MODEL_HF_ORIGIN = `https://huggingface.co/${MODEL_REPO}`;
 const MODEL_MIRROR_ORIGIN = 'https://hf-mirror.com';
 /** 模型相对路径（与库内 PATH_MAP[voiceId] 一致） */
@@ -219,6 +220,14 @@ async function mirrorDirectUrl(relPath: string, signal: AbortSignal): Promise<st
   return `${MODEL_MIRROR_ORIGIN}/api/resolve-cache/models/${MODEL_REPO}/${info.sha}/${relPath}`;
 }
 
+/** ModelScope（魔搭，阿里国内 CDN）镜像仓：与官方音色包字节级同款（实测 63201294/4822 逐位一致），
+ *  但文件改名为 model.onnx / model.onnx.json，需按尾缀映射 */
+const MODEL_SCOPE_REPO_API = 'https://modelscope.cn/api/v1/models/Trelis/piper-zh-cn-huayan-medium/repo';
+function modelScopeUrl(relPath: string): string {
+  const fileName = relPath.endsWith('.json') ? 'model.onnx.json' : 'model.onnx';
+  return `${MODEL_SCOPE_REPO_API}?FilePath=${fileName}&Revision=master`;
+}
+
 const MODEL_SOURCES: ModelSource[] = [
   {
     label: 'HF 直连',
@@ -229,6 +238,13 @@ const MODEL_SOURCES: ModelSource[] = [
     label: 'hf-mirror',
     origin: `${MODEL_MIRROR_ORIGIN}/${MODEL_REPO}/resolve/main`,
     resolveUrl: mirrorDirectUrl,
+  },
+  {
+    // 国内第三源：hf-mirror 的 CDN 对 Android 原生栈偶发 TLS 链验证失败（实测），
+    // 魔搭为纯国内链路兜底；其 API 无 CORS 头，流式必拦、恒走原生通道（base64 解码已就位）
+    label: 'ModelScope',
+    origin: MODEL_SCOPE_REPO_API,
+    resolveUrl: async (relPath) => modelScopeUrl(relPath),
   },
 ];
 

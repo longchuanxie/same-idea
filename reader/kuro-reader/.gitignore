@@ -34,3 +34,4 @@ android/app/.settings/
 
 # WebDAV 本地测试夹具
 .webdav-fixture/
+outputs/

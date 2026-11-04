@@ -6,7 +6,7 @@
  * 在 Web 上全部空操作（generationNotification 内部按平台分流）。
  */
 
-import { getKnowledgeTask } from '@/services/ai/knowledgeTasks'
+import { knowledgeTaskLabel } from '@/services/ai/knowledgeTaskLabels'
 import {
   notifyGenerationFinished,
   stopGenerationForeground,
@@ -40,7 +40,7 @@ export function initGenerationBackground(): void {
         if (!event.cancelled && (!event.ok || getGenerationRecords().length === 0)) {
           void notifyGenerationFinished(
             event.bookTitle,
-            getKnowledgeTask(event.taskType).label,
+            knowledgeTaskLabel(event.taskType),
             event.ok ? undefined : event.error
           )
         }
@@ -90,7 +90,7 @@ function syncGenerationQueueState(trigger: 'enqueued' | 'started' | 'progress'):
   void syncGenerationNotification({
     active: true,
     bookTitle: running.bookTitle,
-    taskLabel: getKnowledgeTask(running.type).label,
+    taskLabel: knowledgeTaskLabel(running.type),
     done: running.done,
     total: running.total,
     pendingCount: getGenerationRecords().filter((r) => r.status === 'queued').length,

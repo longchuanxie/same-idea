@@ -39,6 +39,8 @@ export default defineConfig({
           // 听书神经网络引擎(onnxruntime-web 等重依赖),仅在选用时随引擎动态加载
           'vendor-tts': ['@mintplex-labs/piper-tts-web', 'onnxruntime-web'],
         },
+        // Supertonic(transformers.js 及其嵌套 onnxruntime 1.31-dev)经动态 import
+        // 自动独立成 chunk——绝不并入 vendor-tts，与 piper 的 ort 1.29 各随各的引擎懒加载
       },
     },
   },

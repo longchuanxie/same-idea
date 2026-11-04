@@ -17,3 +17,8 @@ interface ImportMetaEnv {
 interface ImportMeta {
   readonly env: ImportMetaEnv;
 }
+
+// 原生 TtsPlaybackKeepAlive 看门狗按名注入求值的恢复回调（ttsNotification.ts 装卸）
+interface Window {
+  __kuroTtsHeartbeatMissed?: () => void;
+}

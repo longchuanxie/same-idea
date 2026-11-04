@@ -110,6 +110,44 @@ export async function syncTtsPlaybackNotification(state: TtsPlaybackNotification
   await enqueue(applyDesiredState);
 }
 
+/** 原生看门狗注入的恢复回调：返回 true 表示仍在播（调度已重启，看门狗续命），
+ *  false 表示已不在播（看门狗由 stopHeartbeat 撤下，暂停过夜不空转注入） */
+type TtsHeartbeatMissedHandler = () => boolean;
+
+let heartbeatMissedHandler: TtsHeartbeatMissedHandler | null = null;
+
+/**
+ * 每分块起播时上报播报心跳（仅原生平台生效）。锁屏数分钟后 Chromium 挂起 WebView
+ * 任务队列——分块链（onDone → 下一块）死在半途而前台服务、wakelock 全部健在；
+ * 原生看门狗在心跳超时后注入 evaluateJavascript 调用恢复回调，把调度链踹活。
+ */
+export function noteTtsChunkStarted(): void {
+  if (!isNativePlatform()) return;
+  void TtsPlaybackKeepAlive.heartbeat().catch(() => undefined);
+}
+
+/**
+ * 注册/注销心跳超时的恢复回调（由 useSpeech 在播报会话的 start/stop 生命周期挂拆）。
+ * 注入回调必须挂 window（原生侧按名注入求值），模块重复调用以最新为准。
+ */
+export function setTtsHeartbeatMissedHandler(handler: TtsHeartbeatMissedHandler | null): void {
+  heartbeatMissedHandler = handler;
+  if (!isNativePlatform()) return;
+  window.__kuroTtsHeartbeatMissed = handler
+    ? () => {
+        if (!heartbeatMissedHandler) {
+          void TtsPlaybackKeepAlive.stopHeartbeat().catch(() => undefined);
+          return;
+        }
+        if (!heartbeatMissedHandler()) {
+          void TtsPlaybackKeepAlive.stopHeartbeat().catch(() => undefined);
+        }
+      }
+    : undefined;
+  // 拆卸（stop/卸载）即撤原生看门狗，不留无回调的空转注入
+  if (!handler) void TtsPlaybackKeepAlive.stopHeartbeat().catch(() => undefined);
+}
+
 /**
  * 请求通知权限（Android 13+ 运行时权限）。在用户开启听书时调用——上下文明确的时机
  * 弹系统对话框。授权成功时若朗读已在进行（弹窗期间已起播），立即补发常驻通知。
@@ -164,5 +202,7 @@ export function _resetTtsNotificationForTesting(): void {
   postedSignature = null;
   legacyChannelSwept = false;
   permissionDeniedNotified = false;
+  heartbeatMissedHandler = null;
+  if (typeof window !== 'undefined') window.__kuroTtsHeartbeatMissed = undefined;
   queue = Promise.resolve();
 }

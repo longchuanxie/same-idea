@@ -279,6 +279,32 @@ describe('preloadPiperModel', () => {
     expect(createMock).toHaveBeenCalledTimes(1)
   })
 
+  it('HF 与镜像全失败时回退 ModelScope 国内源（文件名映射 + base64 解码落盘）', async () => {
+    const configRaw = new TextEncoder().encode('{"audio":{"sample_rate":22050}}')
+    const modelRaw = new Uint8Array([0x08, 0x07, 0x12, 0xab, 0x00, 0xff, 0x9c])
+    capacitorHttpGet.mockImplementation(async ({ url }: { url: string }) => {
+      if (url.includes('modelscope.cn')) {
+        return { data: btoa(String.fromCharCode(...(url.includes('model.onnx.json') ? configRaw : modelRaw))) }
+      }
+      throw new Error('native failed')
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed') }))
+    const mod = await loadEngine()
+    await mod.preloadPiperModel()
+    // 两个文件都落到 ModelScope 原生通道，且尾缀映射到魔搭的改名文件
+    const msUrls = capacitorHttpGet.mock.calls
+      .map((call) => String((call[0] as { url: string }).url))
+      .filter((url) => url.includes('modelscope.cn'))
+    expect(msUrls).toEqual([
+      `${'https://modelscope.cn/api/v1/models/Trelis/piper-zh-cn-huayan-medium/repo'}?FilePath=model.onnx.json&Revision=master`,
+      `${'https://modelscope.cn/api/v1/models/Trelis/piper-zh-cn-huayan-medium/repo'}?FilePath=model.onnx&Revision=master`,
+    ])
+    // 经 base64 解码后的真二进制落盘
+    expect([...opfsFiles.get('zh_CN-huayan-medium.onnx.json')!]).toEqual([...configRaw])
+    expect([...opfsFiles.get('zh_CN-huayan-medium.onnx')!]).toEqual([...modelRaw])
+    expect(createMock).toHaveBeenCalledTimes(1)
+  })
+
   it('并发触发共享同一次下载', async () => {
     storedMock.mockResolvedValue([])
     let release!: () => void

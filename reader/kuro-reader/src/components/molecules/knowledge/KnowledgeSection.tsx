@@ -8,7 +8,8 @@ import { COPY } from '@/constants/copy'
 import { settingsPath, knowledgePath } from '@/constants/routes'
 import { t } from '@/i18n';
 import { isProviderConfigured } from '@/services/ai/aiClient'
-import { KNOWLEDGE_TASKS, getKnowledgeTask, getKnowledgeTasksForKind } from '@/services/ai/knowledgeTasks'
+import { knowledgeTaskHint, knowledgeTaskLabel } from '@/services/ai/knowledgeTaskLabels'
+import { KNOWLEDGE_TASKS, getKnowledgeTask, getKnowledgeTasksForKind, regenerateOptionsFor } from '@/services/ai/knowledgeTasks'
 import { getPdfPageTexts } from '@/services/pdfText'
 import { loadTextContent } from '@/services/textContent'
 import { useAppStore } from '@/stores/useAppStore'
@@ -111,11 +112,17 @@ const TaskCard: React.FC<TaskCardProps> = ({
       setOptionsOpen(true)
       return
     }
-    void generateArtifact(book, type)
+    requestGenerate()
   }
 
   const runGenerate = (options?: KnowledgeGenerationOptions) => {
     if (!ensureAiConfiguredOrHint(navigate)) return
+    // 双击/与他页并发触发时给出反馈，而不是静默吞掉重复请求
+    const state = useKnowledgeStore.getState().generation[`${book.id}:${type}`]
+    if (state?.status === 'running' || state?.status === 'queued') {
+      toast(t('已在生成中——进度见本卡片与系统通知'))
+      return
+    }
     void generateArtifact(book, type, options)
   }
 
@@ -155,7 +162,8 @@ const TaskCard: React.FC<TaskCardProps> = ({
             className="w-8 h-8 flex items-center justify-center rounded-full text-on-surface-variant hover:text-primary hover:bg-surface-variant transition-colors"
             onClick={(e) => {
               e.stopPropagation()
-              requestGenerate()
+              // 与查看器「重新生成」同语义：范围件仍是原范围，不悄悄升级全书
+              requestGenerate(regenerateOptionsFor(artifact))
             }}
           >
             <span className="material-symbols-outlined text-icon-sm">refresh</span>
@@ -179,7 +187,7 @@ const TaskCard: React.FC<TaskCardProps> = ({
 
       {/* 范围/增量的产物态摘要：让"这份图谱覆盖了什么"一眼可见 */}
       {artifact && idle && artifact.meta?.scope && (
-        <p className="font-label text-label-xs text-on-surface-faint mt-1">{t('覆盖第')}{(artifact.meta.scope.from ?? 0) + 1}-{(artifact.meta.scope.to ?? 0) + 1}{t('章')}{artifact.meta.detail === 'core' ? t(' · 核心版') : artifact.meta.detail === 'rich' ? t(' · 详尽版') : ''}
+        <p className="font-label text-label-xs text-on-surface-faint mt-1">{t('覆盖第')}{(artifact.meta.scope.from ?? 0) + 1}-{(artifact.meta.scope.to ?? 0) + 1}{book.format === 'pdf' ? t('页') : t('章')}{artifact.meta.detail === 'core' ? t(' · 核心版') : artifact.meta.detail === 'rich' ? t(' · 详尽版') : ''}
         </p>
       )}
       {/* 分析完整性对账：块被体量护栏截断时必须显性告警，不能静默丢章节 */}
@@ -234,8 +242,14 @@ const TaskCard: React.FC<TaskCardProps> = ({
         </div>
       )}
 
-      {error && !running && (
-        <p className="font-label text-label-sm text-seal mt-2 line-clamp-2">{error}</p>
+      {error && !running && !queued && (
+        <div className="mt-2 flex items-center justify-between gap-2" onClick={(e) => e.stopPropagation()}>
+          <p className="min-w-0 flex-1 font-label text-label-sm text-seal line-clamp-2">{error}</p>
+          <button
+            className="shrink-0 font-label text-label-md text-primary hover:opacity-80"
+            onClick={() => requestGenerate(regenerateOptionsFor(artifact))}
+          >{t('重试')}</button>
+        </div>
       )}
 
       <GenerationOptionsSheet
@@ -372,9 +386,9 @@ export const KnowledgeSection: React.FC<{ book: Book }> = ({ book }) => {
                 key={task.type}
                 book={book}
                 type={task.type}
-                label={task.label}
+                label={knowledgeTaskLabel(task.type)}
                 icon={task.icon}
-                hint={task.hint}
+                hint={knowledgeTaskHint(task.type)}
                 artifact={artifacts.find((a) => a.type === task.type)}
                 running={state?.status === 'running'}
                 queued={state?.status === 'queued'}

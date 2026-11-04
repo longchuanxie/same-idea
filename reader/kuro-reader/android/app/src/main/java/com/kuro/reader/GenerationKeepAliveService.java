@@ -3,6 +3,7 @@ package com.kuro.reader;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -109,10 +110,20 @@ public class GenerationKeepAliveService extends Service {
     }
 
     private Notification buildNotification(String title, String body, boolean ongoing) {
+        // 点击回 App（与听书通知同款）：前台服务通知不可点开是 Android UX 反模式，
+        // 进度/终态通知都应把用户带回正在进行的任务
+        Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        PendingIntent contentIntent = null;
+        if (launch != null) {
+            contentIntent = PendingIntent.getActivity(this, 0, launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        }
         return new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_knowledge)
                 .setContentTitle(title == null || title.isEmpty() ? getString(R.string.app_name) : title)
                 .setContentText(body == null ? "" : body)
+                .setContentIntent(contentIntent)
+                .setAutoCancel(!ongoing)
                 .setOngoing(ongoing)
                 .setOnlyAlertOnce(true)
                 .setSilent(true)

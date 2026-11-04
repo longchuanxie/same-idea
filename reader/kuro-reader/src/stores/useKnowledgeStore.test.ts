@@ -2,8 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { chatCompletionJson } from '@/services/ai/aiClient'
 import { buildBookCorpus, BookCorpusError } from '@/services/knowledge/bookCorpus'
+import { generationTaskRepo, type GenerationTaskRecord } from '@/services/storage/generationTaskRepo'
 import { useAppStore } from '@/stores/useAppStore'
-import { useKnowledgeStore } from '@/stores/useKnowledgeStore'
+import { hydrateFailedGenerationStates, useKnowledgeStore } from '@/stores/useKnowledgeStore'
 import type { Book, KnowledgeArtifact } from '@/types'
 
 // ---- 模块替身（vi.mock 由 vitest 提升到导入之前执行） ----
@@ -355,5 +356,58 @@ describe('useKnowledgeStore.generateArtifact · 生成灵活性', () => {
     expect(useKnowledgeStore.getState().generation['book-1:character-graph']?.error).toContain(
       '没有发现需要补充的新章节'
     )
+  })
+})
+
+describe('hydrateFailedGenerationStates · 重启后失败留档回显', () => {
+  const failedRecord = (overwrites: Partial<GenerationTaskRecord> = {}): GenerationTaskRecord => ({
+    id: 'book-9:character-graph',
+    bookId: 'book-9',
+    bookTitle: '长夜',
+    type: 'character-graph',
+    status: 'failed',
+    createdAt: new Date('2026-10-20T08:00:00').toISOString(),
+    updatedAt: new Date('2026-10-20T08:05:00').toISOString(),
+    done: 3,
+    total: 10,
+    error: '片段 4/10 请求失败：超时（稍后重新生成会从该片段继续，已完成部分不重跑）',
+    ...overwrites,
+  })
+
+  it('failed 记录镜像为错误态（含进度与原因）——重启后失败不再隐身', async () => {
+    await generationTaskRepo.save(failedRecord())
+    try {
+      await hydrateFailedGenerationStates()
+      const entry = useKnowledgeStore.getState().generation['book-9:character-graph']
+      expect(entry?.status).toBe('error')
+      expect(entry?.error).toContain('片段 4/10 请求失败')
+      expect(entry?.done).toBe(3)
+      expect(entry?.total).toBe(10)
+    } finally {
+      await generationTaskRepo.remove('book-9:character-graph')
+    }
+  })
+
+  it('无 error 字段的 failed 记录用可读兜底文案（指向重试断点续跑）', async () => {
+    const { error: _omit, ...rest } = failedRecord()
+    await generationTaskRepo.save(rest as GenerationTaskRecord)
+    try {
+      await hydrateFailedGenerationStates()
+      const entry = useKnowledgeStore.getState().generation['book-9:character-graph']
+      expect(entry?.status).toBe('error')
+      expect(entry?.error).toContain('重试')
+    } finally {
+      await generationTaskRepo.remove('book-9:character-graph')
+    }
+  })
+
+  it('queued/running 记录不镜像（那些由队列自身的启动续跑接管）', async () => {
+    await generationTaskRepo.save(failedRecord({ status: 'queued', id: 'book-8:mindmap', bookId: 'book-8', type: 'mindmap' }))
+    try {
+      await hydrateFailedGenerationStates()
+      expect(useKnowledgeStore.getState().generation['book-8:mindmap']).toBeUndefined()
+    } finally {
+      await generationTaskRepo.remove('book-8:mindmap')
+    }
   })
 })

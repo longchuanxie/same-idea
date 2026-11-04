@@ -196,4 +196,25 @@ describe('NativeTtsEngine（系统语音引擎）', () => {
     expect(onDone).not.toHaveBeenCalled();
     expect(onError).not.toHaveBeenCalled();
   });
+
+  it('对话语调（pitch）透传到系统 TTS：缺省为 1、对话块传 1.2', async () => {
+    vi.useFakeTimers();
+    const seen: Array<{ pitch?: number; rate?: number }> = [];
+    pluginState.speakImpl = async (options) => {
+      seen.push(options as { pitch?: number; rate?: number });
+    };
+    const engine = new NativeTtsEngine();
+
+    const speakAndWait = async (text: string, pitch?: number) => {
+      let done = false;
+      engine.speak(text, { rate: 1, lang: 'zh-CN', pitch }, { onDone: () => { done = true; }, onError: () => { done = true; } });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(done).toBe(true);
+    };
+    // 顺序执行：第二次 speak 的令牌换代会淘汰尚在动态 import 中的前次调用
+    await speakAndWait('旁白句。', undefined);
+    await speakAndWait('“对话句。”', 1.2);
+
+    expect(seen.map((o) => o.pitch)).toEqual([1, 1.2]);
+  });
 });

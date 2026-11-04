@@ -87,7 +87,7 @@ export class NativeTtsEngine implements TtsEngine {
     const graceDeadline = Date.now() + INIT_GRACE_MS;
     for (;;) {
       try {
-        await plugin.speak({ text, lang: ctx.lang, rate: ctx.rate });
+        await plugin.speak({ text, lang: ctx.lang, rate: ctx.rate, pitch: ctx.pitch ?? 1 });
         if (token !== this.tokenRef) return;
         this.current = null;
         handlers.onDone();

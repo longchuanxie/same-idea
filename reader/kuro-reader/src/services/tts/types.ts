@@ -1,4 +1,4 @@
-export type TtsEngineId = 'system' | 'native' | 'neural' | 'server';
+export type TtsEngineId = 'system' | 'native' | 'neural' | 'server' | 'supertonic';
 export type TtsEngineSetting = 'auto' | TtsEngineId;
 
 export interface TtsSpeakContext {
@@ -6,6 +6,8 @@ export interface TtsSpeakContext {
   rate: number;
   /** BCP 47 语言标签,如 'zh-CN' */
   lang: string;
+  /** 对话语调（1 = 默认/旁白；>1 为对话的略高音调）。不支持音调的引擎忽略 */
+  pitch?: number;
 }
 
 export interface TtsSpeakHandlers {

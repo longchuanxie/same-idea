@@ -11,8 +11,8 @@ android {
         applicationId "com.kuro.reader"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 37
-        versionName "1.36"
+        versionCode 38
+        versionName "1.37"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -48,6 +48,20 @@ android {
         }
     }
 }
+
+// Google Play 上架格式为 AAB（新 app 强制 + Play App Signing）；
+// bundleRelease 收尾后把 app-release.aab 复制成 kuro-reader-v<版本>.aab，命名与 APK 对齐
+tasks.register('renameReleaseBundle', Copy) {
+    dependsOn 'bundleRelease'
+    from layout.buildDirectory.dir('outputs/bundle/release')
+    include 'app-release.aab'
+    // 独立目录存放：AGP 的 produceReleaseBundleIdeListingFile 把整个 outputs/bundle 树
+    // 登记为自己的输出，同级/子级写入都会触发 Gradle 任务依赖校验失败
+    into layout.buildDirectory.dir('outputs/play')
+    rename { "kuro-reader-v${android.defaultConfig.versionName}.aab" }
+}
+// AGP 在配置晚期才注册 bundleRelease：用 matching 惰性挂 finalizedBy
+tasks.matching { it.name == 'bundleRelease' }.configureEach { finalizedBy 'renameReleaseBundle' }
 
 repositories {
     flatDir{

@@ -132,7 +132,7 @@ export interface ContentSanitizeSettings {
 }
 
 /** 听书发音引擎(与 services/tts 的 TtsEngineSetting 一致;'native' 仅 App 内展示) */
-export type TtsEngineOption = 'auto' | 'system' | 'native' | 'neural' | 'server'
+export type TtsEngineOption = 'auto' | 'system' | 'native' | 'neural' | 'server' | 'supertonic'
 
 export interface UserSettings {
   theme: 'light' | 'dark' | 'auto'
@@ -163,6 +163,10 @@ export interface UserSettings {
   verticalWriting: boolean
   /** 听书发音引擎;auto=原生环境走系统语音引擎(Android 系统 TTS)、桌面走浏览器语音 */
   ttsEngine: TtsEngineOption
+  /** Supertonic 音色（F1-F5 女声 / M1-M5 男声，试验档） */
+  ttsSupertonicVoice: 'F1' | 'F2' | 'F3' | 'F4' | 'F5' | 'M1' | 'M2' | 'M3' | 'M4' | 'M5'
+  /** 听书韵律：引号内对话以略高音调朗读，与旁白区分（本地文本层分析，全部引擎受益） */
+  ttsDialogueProsody: boolean
   /** 用户已取消过音色包下载确认,不再重复弹窗(再次主动选择神经网络视为同意) */
   ttsModelPromptDismissed: boolean
   /** 自定义 TTS 服务(OpenAI 兼容 /v1/audio/speech) */

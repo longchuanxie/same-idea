@@ -3,12 +3,15 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import { COPY } from '@/constants/copy';
-import { ROUTES, askPath, atlasPath, knowledgePath } from '@/constants/routes';
+import { AI_CONTENT_REPORT_URL } from '@/constants/externalLinks';
+import { ROUTES, askPath, atlasPath, knowledgePath, settingsPath } from '@/constants/routes';
 import { t } from "@/i18n";
+import { knowledgeArtifactTitleLabel } from '@/services/ai/knowledgeTaskLabels';
 import { getKnowledgeTask } from '@/services/ai/knowledgeTasks';
+import { subscribeGenerationQueue } from '@/services/knowledge/generationQueue';
 import { knowledgeRepo } from '@/services/storage/knowledgeRepo';
 import { useLibraryStore } from '@/stores/useLibraryStore';
-import type { KnowledgeArtifact } from '@/types';
+import type { Book, KnowledgeArtifact, MindmapNodeData } from '@/types';
 import { booksHavingKind } from '@/utils/crossBookGraph';
 const KIND_LABELS: Record<KnowledgeArtifact['type'], string> = {
     'character-graph': t('人物图谱'),
@@ -19,7 +22,7 @@ const KIND_LABELS: Record<KnowledgeArtifact['type'], string> = {
     'story-beats': t('叙事节拍'),
     'chapter-summary': t('章节总结'),
 };
-function artifactMeta(artifact: KnowledgeArtifact): string {
+function artifactMeta(artifact: KnowledgeArtifact, book?: Book): string {
     const parts: string[] = [];
     if (artifact.type === 'character-graph' || artifact.type === 'concept-graph') {
         const graph = artifact.data as {
@@ -28,6 +31,11 @@ function artifactMeta(artifact: KnowledgeArtifact): string {
         };
         const entity = artifact.type === 'concept-graph' ? t('概念') : t('人物');
         parts.push(t('{{arg1}} {{entity}} · {{arg2}} 关系', { arg1: graph.nodes?.length ?? 0, entity: entity, arg2: graph.edges?.length ?? 0 }));
+    }
+    else if (artifact.type === 'mindmap') {
+        const countNodes = (node: MindmapNodeData): number =>
+            1 + (node.children ?? []).reduce((sum, child) => sum + countNodes(child), 0);
+        parts.push(t('{{arg1}} 节点', { arg1: countNodes(artifact.data as MindmapNodeData) }));
     }
     else if (artifact.type === 'glossary') {
         const glossary = artifact.data as {
@@ -56,7 +64,10 @@ function artifactMeta(artifact: KnowledgeArtifact): string {
         parts.push(t('{{arg1}} 要点', { arg1: points }));
     }
     if (artifact.meta?.chapterCount)
-        parts.push(t('覆盖 {{arg1}} 章', { arg1: artifact.meta.chapterCount }));
+        // PDF 的「章」实为页：与查看器/档案卡同一口径，学术读者按页码找内容
+        parts.push(book?.format === 'pdf'
+            ? t('覆盖 {{arg1}} 页', { arg1: artifact.meta.chapterCount })
+            : t('覆盖 {{arg1}} 章', { arg1: artifact.meta.chapterCount }));
     // 短日期（9/12）：移动端卡片元信息一行放得下，不再被截断
     parts.push(new Date(artifact.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }));
     return parts.join(' · ');
@@ -70,12 +81,22 @@ export const KnowledgeHubPage: React.FC = () => {
     useEffect(() => {
         loadBooks();
         let cancelled = false;
-        knowledgeRepo.getAll().then((all) => {
-            if (!cancelled)
-                setArtifacts(all);
+        const refresh = () => {
+            knowledgeRepo.getAll().then((all) => {
+                if (!cancelled)
+                    setArtifacts(all);
+            });
+        };
+        refresh();
+        // 后台队列在别处落库（用户可能正停在别的书/别的页面）：任务成功即刷新，
+        // 新知识件当场出现在总目，不等重进页面
+        const unsubscribe = subscribeGenerationQueue((event) => {
+            if (event.type === 'settled' && event.ok)
+                refresh();
         });
         return () => {
             cancelled = true;
+            unsubscribe();
         };
     }, [loadBooks]);
     const bookById = useMemo(() => new Map(books.map((b) => [b.id, b])), [books]);
@@ -144,7 +165,10 @@ export const KnowledgeHubPage: React.FC = () => {
           <span className="material-symbols-outlined text-[44px] text-on-surface-faint">psychology</span>
           <p className="font-label text-label-lg text-on-surface-variant mt-3">{t('馆藏知识件还空着')}</p>
           <p className="font-label text-label-sm text-on-surface-faint mt-1">{t('到书籍档案卡的「知识库」区块，先在设置里配好 AI 服务再生成')}</p>
-          <button type="button" className="btn-seal mt-4 px-5 py-2" onClick={() => navigate(ROUTES.LIBRARY)}>{t('去书库挑一本书')}</button>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <button type="button" className="btn-seal px-5 py-2" onClick={() => navigate(ROUTES.LIBRARY)}>{t('去书库挑一本书')}</button>
+            <button type="button" className="btn-secondary px-4 py-2" onClick={() => navigate(settingsPath('ai'))}>{t('去配置 AI 服务')}</button>
+          </div>
         </div>)}
 
       {groups.map(({ bookId, book, artifacts: list }) => (<section key={bookId} className="mb-5">
@@ -165,20 +189,27 @@ export const KnowledgeHubPage: React.FC = () => {
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1.5">
                       <span className="min-w-0 flex-1 font-label text-label-md text-on-surface truncate">
-                        {artifact.title}
+                        {knowledgeArtifactTitleLabel(artifact.type)}
                       </span>
                       <span className="font-label text-label-xs text-on-surface-faint flex-shrink-0 rounded-full border border-outline-variant px-1.5 leading-4">
                         {KIND_LABELS[artifact.type]}
                       </span>
                     </span>
                     <span className="mt-0.5 block font-mono text-label-xs text-on-surface-variant truncate">
-                      {artifactMeta(artifact)}
+                      {artifactMeta(artifact, book)}
                     </span>
                   </span>
                 </button>);
             })}
           </div>
         </section>))}
+
+        {/* AI 生成内容反馈通道（Google Play「AI-generated content」政策要求；设置-关于有同款入口） */}
+        <p className="mt-2 mb-2 text-center font-label text-label-sm text-on-surface-faint">
+          <a className="underline" href={AI_CONTENT_REPORT_URL} target="_blank" rel="noreferrer">
+            {t('AI 生成内容有问题或令人不适？点此反馈')}
+          </a>
+        </p>
     </div>);
 };
 export default KnowledgeHubPage;

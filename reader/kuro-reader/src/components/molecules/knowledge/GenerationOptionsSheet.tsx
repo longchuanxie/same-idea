@@ -50,6 +50,9 @@ export const GenerationOptionsSheet: React.FC<GenerationOptionsSheetProps> = ({
   const baseChapterCount = artifact?.meta?.bookChapterCount ?? artifact?.meta?.chapterCount ?? null;
   const hasNewChapters =
     Boolean(artifact) && totalChapters != null && baseChapterCount != null && totalChapters > baseChapterCount;
+  // PDF 的「章」实为页（学术主力场景就是论文 PDF）：整套文案按书型切换单位词
+  const isPdf = book.format === 'pdf';
+  const unitWord = isPdf ? t('页') : t('章');
 
   // 章节总结这类「先圈范围」的任务默认落在起止章模式——全书对它们既贵又非所求
   const [mode, setMode] = useState<'all' | 'range'>(getKnowledgeTask(type).requireScope ? 'range' : 'all');
@@ -100,7 +103,11 @@ export const GenerationOptionsSheet: React.FC<GenerationOptionsSheetProps> = ({
       >
         <h3 className="font-display text-headline-sm text-primary mb-1">{t('自定义生成{{label}}', { label: label })}</h3>
         <p className="font-label text-label-xs text-on-surface-faint mb-4">
-          {totalChapters != null ? t('本书共 {{totalChapters}} 章 · ', { totalChapters: totalChapters }) : ''}
+          {totalChapters != null
+            ? (isPdf
+                ? t('本书共 {{totalChapters}} 页 · ', { totalChapters: totalChapters })
+                : t('本书共 {{totalChapters}} 章 · ', { totalChapters: totalChapters }))
+            : ''}
           {book.title}
         </p>
 
@@ -117,8 +124,10 @@ export const GenerationOptionsSheet: React.FC<GenerationOptionsSheetProps> = ({
             <span className={`material-symbols-outlined text-icon-md ${incremental ? 'text-primary' : 'text-on-surface-faint'}`}>
               {incremental ? 'check_circle' : 'radio_button_unchecked'}
             </span>
-            <span className="min-w-0">
-              <span className="block font-label text-label-sm text-on-surface">{t('只补新章节（第 {{incrementalFrom}} 章起）', { incrementalFrom: incrementalFrom })}</span>
+              <span className="min-w-0">
+              <span className="block font-label text-label-sm text-on-surface">{isPdf
+                ? t('只补新内容（第 {{incrementalFrom}} 页起）', { incrementalFrom: incrementalFrom })
+                : t('只补新章节（第 {{incrementalFrom}} 章起）', { incrementalFrom: incrementalFrom })}</span>
               <span className="block font-label text-label-xs text-on-surface-variant mt-0.5">{t('在现有图谱上并入新内容，快且省——旧关系与原文依据原样保留')}</span>
             </span>
           </button>
@@ -139,7 +148,7 @@ export const GenerationOptionsSheet: React.FC<GenerationOptionsSheetProps> = ({
                   }`}
                   onClick={() => setMode(value)}
                 >
-                  {value === 'all' ? t('全书') : t('起止章')}
+                  {value === 'all' ? t('全书') : isPdf ? t('起止页') : t('起止章')}
                 </button>
               ))}
             </div>
@@ -153,21 +162,21 @@ export const GenerationOptionsSheet: React.FC<GenerationOptionsSheetProps> = ({
                   value={fromText}
                   onChange={(e) => setFromText(e.target.value)}
                   placeholder="1"
-                  aria-label={t('起始章')}
+                  aria-label={isPdf ? t('起始页') : t('起始章')}
                   className="input-field w-20 font-mono text-label-sm"
                 />
-                <span className="font-label text-label-sm text-on-surface-variant whitespace-nowrap">{t('章 至 第')}</span>
+                <span className="font-label text-label-sm text-on-surface-variant whitespace-nowrap">{isPdf ? t('页 至 第') : t('章 至 第')}</span>
                 <input
                   type="number"
                   min={1}
                   inputMode="numeric"
                   value={toText}
                   onChange={(e) => setToText(e.target.value)}
-                  placeholder={totalChapters != null ? String(totalChapters) : t('末章')}
-                  aria-label={t('结束章（留空到末尾）')}
+                  placeholder={totalChapters != null ? String(totalChapters) : isPdf ? t('末页') : t('末章')}
+                  aria-label={isPdf ? t('结束页（留空到末尾）') : t('结束章（留空到末尾）')}
                   className="input-field w-20 font-mono text-label-sm"
                 />
-                <span className="font-label text-label-sm text-on-surface-variant whitespace-nowrap">{t('章')}</span>
+                <span className="font-label text-label-sm text-on-surface-variant whitespace-nowrap">{unitWord}</span>
               </div>
             )}
           </div>

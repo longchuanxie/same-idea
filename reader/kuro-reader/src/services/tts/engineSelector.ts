@@ -1,6 +1,7 @@
 import { NativeTtsEngine, isNativeTtsAvailable } from './nativeTtsEngine';
 import { PiperEngine } from './piperEngine';
 import { ServerTtsEngine } from './serverTtsEngine';
+import { SupertonicEngine } from './supertonicEngine';
 import type { TtsEngine, TtsEngineSetting } from './types';
 import { WebSpeechEngine, isWebSpeechSupported } from './webSpeechEngine';
 
@@ -16,6 +17,7 @@ export interface TtsEngineConfig {
 let systemEngine: WebSpeechEngine | null = null;
 let nativeEngine: NativeTtsEngine | null = null;
 let piperEngine: PiperEngine | null = null;
+let supertonicEngine: SupertonicEngine | null = null;
 
 function getSystemEngine(): TtsEngine {
   systemEngine ??= new WebSpeechEngine();
@@ -30,6 +32,11 @@ function getNativeEngine(): TtsEngine {
 function getPiperEngine(): TtsEngine {
   piperEngine ??= new PiperEngine();
   return piperEngine;
+}
+
+function getSupertonicEngine(): TtsEngine {
+  supertonicEngine ??= new SupertonicEngine();
+  return supertonicEngine;
 }
 
 /** 神经网络引擎在任何浏览器环境可用（WASM/模型在 speak 时按需加载），移动端最稳的兜底 */
@@ -59,6 +66,9 @@ export function resolveEngine(config: TtsEngineConfig): TtsEngine {
       return isNativeTtsAvailable() ? getNativeEngine() : getAutoEngine();
     case 'neural':
       return getPiperEngine();
+    case 'supertonic':
+      // 试验档：不进 auto 链，显式选择才用（模型 262MB，首次启用前由调用方确认）
+      return getSupertonicEngine();
     case 'server': {
       const server = new ServerTtsEngine({
         url: config.serverUrl,

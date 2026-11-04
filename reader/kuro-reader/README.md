@@ -186,11 +186,23 @@ cd android
 cd android
 ./gradlew assembleRelease
 ```
-构建产物位于 `android/app/build/outputs/apk/release/kuro-reader-v<版本>.apk`（如 `kuro-reader-v1.36.apk`）。
+构建产物位于 `android/app/build/outputs/apk/release/kuro-reader-v<版本>.apk`（如 `kuro-reader-v1.37.apk`）。
+
+### 构建 Google Play 上架包（AAB）
+```bash
+cd android
+./gradlew bundleRelease
+```
+构建产物位于 `android/app/build/outputs/play/kuro-reader-v<版本>.aab`（Play 新 app 强制 AAB + Play App Signing）。
+
 ### 使用 Android Studio 调试
 ```bash
 npx cap open android
 ```
+
+## Google Play 上架
+
+上架规范调研、逐项合规对照与 Play Console 申报材料见 **[docs/play-release/](docs/play-release/README.md)**（target API 36、权限最小化、Data safety 答案、前台服务申报与演示视频脚本、商店文案与图形资产）。隐私政策：[docs/privacy.html](docs/privacy.html)。
 
 ## 设计系统
 

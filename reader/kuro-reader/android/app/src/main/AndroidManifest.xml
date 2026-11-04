@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.kuro.reader">
 
-    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
+    <!-- Google Play：2026-08-31 起新 app/更新必须 target API 36 -->
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
 
     <application
         android:allowBackup="true"
@@ -12,7 +14,8 @@
         android:supportsRtl="true"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true"
-        android:requestLegacyExternalStorage="true">
+        android:enableOnBackInvokedCallback="true"
+        android:localeConfig="@xml/locales_config">
 
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
@@ -79,15 +82,17 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Storage - Full storage access for comic file import and management -->
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- 书籍导入走系统文件选择器（SAF），正文/元数据全部存应用私有 IndexedDB，
+         无任何公共存储读写：READ/WRITE_EXTERNAL_STORAGE 与 MANAGE_EXTERNAL_STORAGE
+         历史上声明过但代码零使用，已删除以满足 Google Play 最小权限审核。 -->
 
     <!-- Keep screen on while reading -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- local-notifications 插件清单会并入 SCHEDULE_EXACT_ALARM；本应用只用「立即上屏」
+         的非精确通知（isExactNotification:false + 过去时间戳），剔除该敏感权限可免 Play
+         的精确闹钟专项申报 -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" tools:node="remove" />
 
         <!-- 知识库生成后台运行：前台服务（dataSync）保活进程 + 进度通知 -->
         <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

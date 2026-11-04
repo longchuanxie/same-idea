@@ -76,4 +76,15 @@ describe('Knowledge 页面冒烟', () => {
     renderAt('/knowledge/b1/kn-missing')
     expect(await screen.findByText(/这个知识件不存在/)).toBeTruthy()
   })
+
+  it('排队中收起修订入口——重生成会盖掉修订，不给「边排队边改」的错觉', async () => {
+    holder.knowledge.generation = { 'b1:character-graph': { status: 'queued', done: 0, total: 0 } }
+    try {
+      renderAt('/knowledge/b1/kn-1')
+      expect(await screen.findByText(/排队中/)).toBeTruthy()
+      expect(screen.queryByText('修订')).toBeNull()
+    } finally {
+      holder.knowledge.generation = {}
+    }
+  })
 })

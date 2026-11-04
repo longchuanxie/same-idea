@@ -24,6 +24,7 @@ export class WebSpeechEngine implements TtsEngine {
     const token = ++this.tokenRef;
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.rate = ctx.rate;
+    utterance.pitch = ctx.pitch ?? 1;
     utterance.lang = ctx.lang;
     // 起播事件：部分内核（微信 X5 等）对象存在却永不发声，编排器以此解除看门狗
     utterance.onstart = () => {

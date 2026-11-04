@@ -9,6 +9,7 @@ import { WebSpeechEngine } from './webSpeechEngine'
 class FakeUtterance {
   text: string;
   rate = 1;
+  pitch = 1;
   lang = '';
   onend: (() => void) | null = null;
   onerror: ((event: { error: string }) => void) | null = null;
@@ -261,3 +262,25 @@ describe('playBlob', () => {
     }
   })
 })
+
+
+describe('WebSpeechEngine 对话语调', () => {
+  it('pitch 透传到 utterance：对话块 1.2、缺省补 1', () => {
+    const engine = new WebSpeechEngine();
+    const handlers = { onDone: () => undefined, onError: () => undefined };
+    engine.speak('"对话。"', { rate: 1, lang: 'zh-CN', pitch: 1.2 }, handlers);
+    engine.speak('旁白。', { rate: 1, lang: 'zh-CN' }, handlers);
+    expect(spoken.map((u) => u.pitch)).toEqual([1.2, 1]);
+  });
+});
+
+describe('engineSelector: Supertonic 试验档', () => {
+  it('显式选择返回 Supertonic 引擎；不进 auto 链', () => {
+    const engine = resolveEngine({ engine: 'supertonic', serverUrl: '', serverModel: '', serverVoice: '' });
+    expect(engine.id).toBe('supertonic');
+    expect(engine.label).toBe('Supertonic');
+    // auto 链落系统/神经网络，不会是 supertonic
+    const auto = resolveEngine({ engine: 'auto', serverUrl: '', serverModel: '', serverVoice: '' });
+    expect(auto.id).not.toBe('supertonic');
+  });
+});

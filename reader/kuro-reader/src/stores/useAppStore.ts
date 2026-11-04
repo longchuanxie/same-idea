@@ -56,6 +56,9 @@ const DEFAULT_SETTINGS: UserSettings = {
   textLayoutMode: 'reflow',
   verticalWriting: false,
   ttsEngine: 'auto',
+  ttsSupertonicVoice: 'F1',
+  // 对话语调区分默认开（本地分析、无副作用；不喜欢的用户可在阅读设置关闭）
+  ttsDialogueProsody: true,
   ttsModelPromptDismissed: false,
   ttsServerUrl: '',
   ttsServerModel: '',
