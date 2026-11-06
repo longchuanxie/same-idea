@@ -17,6 +17,7 @@
 
 **0.3 形守惯例，色承品牌。** 控件的"形"遵循平台肌肉记忆（开关=胶囊、按钮=方角矩形、焦点环=细线圈）；品牌感全部交给色板、衬线字与纸纹。在"形"上做创意（切角、异形、拟物）默认否决，除非用户主动要求。
 → 判例：书签切角被当成渲染残缺；圆形头像块被换成方形藏书印。
+→ 判例（放行面）：立体书脊墙（2026-11-06 用户主动立项）——书架拟物化（书脊朝外 + 选中转出真 3D 书盒封面）由用户裁定放行，是本条「除非用户主动要求」通道的首案；配方见 §2.7，3D 写法豁免见 §5。后续拟物需求先对照本判例：无用户主动裁定，一律回到默认否决。
 
 **0.4 颜色即语义，不是装饰。** 上色前先答语义，答不出就不上色：`seal`=激活/完成/馆藏强调（唯一强调色）；`lamp`=生命力（灯/炉火/荧光），**禁作交互色**；`wood`=结构线；`error`=危险。
 → 判例：焦点环误用 lamp、激活开关一度误用 primary，均被令牌审查纠正。
@@ -131,6 +132,23 @@
 | 空态 | 居中图标（`text-on-surface-faint`）+ `font-label text-label-lg` 标题 + `text-label-sm` 说明 + `.btn-primary`；禁引导性废话文案 |
 | Tab | `font-label` + 激活态墨块（`bg-primary text-on-primary` 圆角块） |
 
+### 2.7 书脊墙（Library 立体书架视图，2026-11-06 立项）
+
+配方类定义在 `index.css @layer components`（`.shelf-*`），尺寸经 CSS 变量由使用处注入（`--spine-w/--spine-h/--cover-w/--spine-c1/--spine-ink`），配方本体不含书目数据。
+
+| 配方 | 类 | 视觉 | 用途 |
+|---|---|---|---|
+| 排 | `.shelf-rack` | flex 底对齐一行书 + 行尾 `.shelf-board` | 书脊墙按行分组容器 |
+| 层板 | `.shelf-board` | wood→wood-deep 渐变薄板 + 上沿高光 + 板下投影（wood 语义=结构，无木纹） | 每排书下的架板 |
+| 书位 | `.shelf-slot` | 自带 `perspective` 的书位（豁免见 §5）；默认态零合成层 | 单本书的落位与选中层叠 |
+| 书脊 | `.shelf-spine` | 竖排书名 + 主色渐变（`--spine-c1/c2` 内容衍生色）+ 顶部在读进度线 | 默认朝读者的 2D 书脊按钮 |
+| 书盒 | `.shelf-box` + `.shelf-box-front/-back/-spine/-edge` | 真 3D 长方体（preserve-3d 四面），选中时绕书脊中轴转出 28°，仅选中那本挂载合成层 | 展开的封面/厚度侧 |
+| 信息条 | `.shelf-info` | 展开态书下的书名·状态·继续阅读药丸 | 展开后的动线 |
+
+交互语义：点书脊=展开（全局同时只展开一本）；点封面/收起=收回；多选模式禁用展开改为点选；`prefers-reduced-motion` 时无过渡。书脊色=封面主色采样（内容衍生，见 `spinePalette.ts` 兜底色板，豁免 §5）。
+
+
+
 ## 3. 形 / 影 / 动 / 层
 
 **圆角角色表**（`full` 只给"圆是功能语义"的东西）：
@@ -170,6 +188,8 @@
 | `MarkdownReaderContent` mark | `bg-lamp/30` | 荧光标记=琥珀（lamp 立项豁免：非交互） |
 | `Home` 今日之灯 | `drop-shadow(lamp)` | lamp 光晕即元素本体 |
 | 阅读器全屏 chrome | 圆钮 FAB、白色浮层 | 沉浸层自有语言，不入馆内体系 |
+| `index.css` `.shelf-*` 书脊墙配方（§2.7） | `perspective` / `rotateY` / `transform-style: preserve-3d` / `translateZ` 真 3D 写法 | 立体书脊墙领域需要（2026-11-06 用户裁定立项，§0.3 判例）；书位自带透视不挂页面根，默认态零合成层 |
+| `src/constants/spinePalette.ts` `SPINE_FALLBACK_PALETTE`（消费方：`SpineShelfView.tsx`） | 8 色布面兜底色板 + 运行时封面主色采样 hex（`--spine-c1` 内联） | 书脊色=内容衍生色（封面本身的花色），非 UI 主题色，不入 §1 令牌；无封面书按 bookId 哈希取兜底色板 |
 
 ## 6. 新组件自查清单
 

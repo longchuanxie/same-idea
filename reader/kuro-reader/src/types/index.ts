@@ -35,6 +35,8 @@ export interface Book {
   isFavorite: boolean
   /** 书籍格式。undefined 视为 'comic' 以兼容旧数据。 */
   format?: BookFormat
+  /** 书脊主色（封面 canvas 采样的 hex，书脊墙视图用）。undefined = 未采样，由兜底色板按 id 哈希补位 */
+  spineColor?: string
   /** 知识库内容类型偏好（小说/学术/自动检测）；缺省 'auto' */
   contentKind?: ContentKindPreference
   /** 按书净化门槛（A 类广告规则）：undefined/'pending' = 待确认（开书弹净化确认门，先只检测）；

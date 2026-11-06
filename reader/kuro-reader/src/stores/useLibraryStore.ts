@@ -26,6 +26,7 @@ import type { Book, Chapter, ReadingProgress, SubLibrary, Tag } from '@/types';
 import { deriveMergedBookTitle, extractArchiveChapterInfo } from '@/utils/comicChapterSplit';
 import { deriveBookId, sha256Hex } from '@/utils/contentHash';
 import { extractTitleFromFileName } from '@/utils/extractTitle';
+import { extractSpineColorFromBlob } from '@/utils/spineAppearance';
 
 /** 替换确认弹窗的对照数据：书架现存 vs 新文件 */
 export interface PendingBookReplace {
@@ -175,6 +176,39 @@ function trackCoverObjectUrl(url: string): string {
   return url;
 }
 
+/** 书脊主色补采在途登记：loadBooks 会被首页挂载/云同步反复触发，防止同书并发重复采样落库 */
+const spineSamplingInFlight = new Set<string>();
+
+/** 书脊主色补采（书脊墙视图）：扫描缺 spineColor 的书，从封面 Blob 采样主色并落库。
+ *  存量书一次性补齐 + 无显式采样路径（批量/档案导入）的兜底；fire-and-forget 不阻塞加载。
+ *  落库前以状态里的最新书目为基底，避免采样窗口内其他字段被旧快照覆盖。 */
+async function ensureSpineColors(api: LibraryStoreApi): Promise<void> {
+  const pending = api
+    .getState()
+    .books.filter((b) => !b.spineColor && !spineSamplingInFlight.has(b.id));
+  for (const book of pending) {
+    spineSamplingInFlight.add(book.id);
+  }
+  for (const book of pending) {
+    try {
+      const fresh = api.getState().books.find((b) => b.id === book.id);
+      if (!fresh || fresh.spineColor) continue;
+      const blob = await bookRepo.getCover(fresh.id);
+      if (!blob || blob.size === 0) continue;
+      const color = await extractSpineColorFromBlob(blob);
+      if (!color) continue;
+      await bookRepo.save({ ...fresh, spineColor: color });
+      api.setState((state) => ({
+        books: state.books.map((b) => (b.id === fresh.id ? { ...b, spineColor: color } : b)),
+      }));
+    } catch {
+      // 单本采样失败不阻塞其余书
+    } finally {
+      spineSamplingInFlight.delete(book.id);
+    }
+  }
+}
+
 /** 导入完成点预热文本书解析缓存：TXT 直接用导入时已拆好的章节落库（含 A/B 类净化——
  *  新书广告门槛按 'pending' 走 detect：排版即净化、广告只检测进摘要，确认门在首开时弹），
  *  首次开书即免整本重解析（长网文为秒级收益）。Markdown 的逐章 parseMarkdownDocument
@@ -236,6 +270,8 @@ async function persistParsedAsNewBook(
   const titled = titleOverride ? { ...book, title: titleOverride } : book;
 
   await bookRepo.saveCover(bookId, parsed.coverBlob);
+  // 书脊主色随封面即时采样（空封面 Blob 采出 null，落库省略由兜底色板补位）
+  const spineColor = await extractSpineColorFromBlob(parsed.coverBlob);
 
   if (parsed.format === 'comic') {
     if (parsed.chapters && parsed.chapters.length > 0) {
@@ -255,12 +291,12 @@ async function persistParsedAsNewBook(
 
   api.setState({ importProgress: 80 });
 
-  await bookRepo.save({ ...titled, tags: [] });
+  await bookRepo.save({ ...titled, tags: [], ...(spineColor ? { spineColor } : {}) });
 
   const coverUrl = trackCoverObjectUrl(URL.createObjectURL(parsed.coverBlob));
 
   api.setState((state) => ({
-    books: [...state.books, { ...titled, tags: [] }],
+    books: [...state.books, { ...titled, tags: [], ...(spineColor ? { spineColor } : {}) }],
     coverUrls: { ...state.coverUrls, [bookId]: coverUrl },
     isImporting: false,
     importProgress: 100,
@@ -270,7 +306,7 @@ async function persistParsedAsNewBook(
     await api.getState().addBooksToSubLibrary(opts.subLibraryId, [titled.id]);
   }
 
-  return { ...titled, tags: [] };
+  return { ...titled, tags: [], ...(spineColor ? { spineColor } : {}) };
 }
 
 function buildPartialImportWarning(failedFiles: string[], unsupportedFiles: string[]): string | null {
@@ -435,6 +471,8 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       }));
 
       set({ books: booksWithTags, coverUrls, readingProgress, subLibraries, tags, isLoading: false });
+      // 书脊主色补采（fire-and-forget）：存量书/无显式采样路径的导入书在此逐本补齐
+      void ensureSpineColors({ setState: set, getState: get });
     } catch (e) {
       set({ error: (e as Error).message, isLoading: false });
     }
@@ -634,8 +672,15 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
         warmTextCacheFromParsed(existing.id, payload.parsed);
       }
 
-      // 封面随新文件刷新：covers store 覆盖写，coverUrls 换新 object URL（旧链接在状态更新后回收）
+      // 封面随新文件刷新：covers store 落库与 coverUrls 换新 object URL（旧链接在状态更新后回收）
       await bookRepo.saveCover(existing.id, payload.parsed.coverBlob);
+      // 封面变了书脊主色跟着重采（覆盖旧色；空封面采出 null 时清掉旧色走兜底色板）
+      const replacedSpineColor = await extractSpineColorFromBlob(payload.parsed.coverBlob);
+      if (replacedSpineColor) {
+        replaced.spineColor = replacedSpineColor;
+      } else {
+        delete replaced.spineColor;
+      }
 
       await bookRepo.save(replaced);
 

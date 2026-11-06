@@ -1232,5 +1232,7 @@
   "原版式打开失败，文件可能已损坏或丢失": "Couldn't open in Original layout — the file may be corrupted or missing",
   "书文件缺失，无法打开正文": "Book file is missing — can't open this book",
   "阅读进度与批注仍在；重新导入原文件后会自动接回": "Your progress and notes are safe; re-import the same file and they'll link back automatically",
-  "选择播报方式": "Choose playback mode"
+  "选择播报方式": "Choose playback mode",
+  "书脊视图": "Spine view",
+  "再读一遍": "Read again"
 }

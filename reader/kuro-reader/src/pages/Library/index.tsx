@@ -6,6 +6,7 @@ import { BookCoverImage } from '@/components/atoms/BookCoverImage';
 import { FormatBadge } from '@/components/atoms/FormatBadge';
 import { BookEditDialog } from '@/components/molecules/BookEditDialog';
 import { ConfirmDialog } from '@/components/molecules/ConfirmDialog';
+import { SpineShelfView } from '@/components/molecules/SpineShelfView';
 import { SubLibraryMenu } from '@/components/molecules/SubLibraryMenu';
 import { ROUTES, bookDetailPath, readerPathForBook, subLibraryPath } from '@/constants/routes';
 import { t } from '@/i18n';
@@ -54,10 +55,14 @@ export const LibraryPage: React.FC = () => {
   const [sortBy, setSortBy] = useState<'title' | 'addedAt' | 'lastReadAt'>('addedAt');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
   const [showSortMenu, setShowSortMenu] = useState(false);
-  /** 书架视图：网格（封面）/ 列表（书脊行），记忆用户选择 */
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>(() =>
-    localStorage.getItem(LIBRARY_VIEW_KEY) === 'list' ? 'list' : 'grid'
-  );
+  /** 书架视图：书脊墙（立体书架，默认）/ 网格（封面）/ 列表（书脊行），记忆用户选择。
+   *  存量 'grid' 一次性迁到书脊墙（2026-11-06 用户裁定书架变立体书架）；'list' 是显式紧凑选择，保留 */
+  const [viewMode, setViewMode] = useState<'grid' | 'list' | 'shelf'>(() => {
+    const stored = localStorage.getItem(LIBRARY_VIEW_KEY);
+    if (stored === 'list') return 'list';
+    if (stored === 'grid') return 'shelf';
+    return 'shelf';
+  });
   /** 长按呼出的情境菜单目标书（动线四：书务动线） */
   const [menuBook, setMenuBook] = useState<Book | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
@@ -316,16 +321,13 @@ export const LibraryPage: React.FC = () => {
 
   useEffect(() => clearLongPress, [clearLongPress]);
 
-  const toggleViewMode = () => {
-    setViewMode((prev) => {
-      const next = prev === 'grid' ? 'list' : 'grid';
-      try {
-        localStorage.setItem(LIBRARY_VIEW_KEY, next);
-      } catch {
-        // localStorage 不可用时仅本次会话生效
-      }
-      return next;
-    });
+  const setView = (mode: 'grid' | 'list' | 'shelf') => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(LIBRARY_VIEW_KEY, mode);
+    } catch {
+      // localStorage 不可用时仅本次会话生效
+    }
   };
 
   const handleBookClick = useCallback((bookId: string) => {
@@ -468,9 +470,19 @@ export const LibraryPage: React.FC = () => {
             <div className="flex items-center border border-outline-variant rounded overflow-hidden">
               <button
                 className={`w-8 h-8 flex items-center justify-center transition-colors ${
+                  viewMode === 'shelf' ? 'option-active' : 'text-on-surface-variant hover:text-primary'
+                }`}
+                onClick={() => setView('shelf')}
+                aria-label={t('书脊视图')}
+                title={t('书脊视图')}
+              >
+                <span className="material-symbols-outlined text-icon-sm">shelves</span>
+              </button>
+              <button
+                className={`w-8 h-8 flex items-center justify-center transition-colors border-l border-outline-variant ${
                   viewMode === 'grid' ? 'option-active' : 'text-on-surface-variant hover:text-primary'
                 }`}
-                onClick={() => viewMode !== 'grid' && toggleViewMode()}
+                onClick={() => setView('grid')}
                 aria-label={t('网格视图')}
                 title={t('网格视图')}
               >
@@ -480,7 +492,7 @@ export const LibraryPage: React.FC = () => {
                 className={`w-8 h-8 flex items-center justify-center transition-colors border-l border-outline-variant ${
                   viewMode === 'list' ? 'option-active' : 'text-on-surface-variant hover:text-primary'
                 }`}
-                onClick={() => viewMode !== 'list' && toggleViewMode()}
+                onClick={() => setView('list')}
                 aria-label={t('列表视图')}
                 title={t('列表视图')}
               >
@@ -643,7 +655,18 @@ export const LibraryPage: React.FC = () => {
       <div className="h-px bg-wood/40 mb-6" aria-hidden="true" />
 
       {displayedBooks.length > 0 ? (
-        viewMode === 'list' ? (
+        viewMode === 'shelf' ? (
+          <SpineShelfView
+            books={displayedBooks}
+            coverUrls={coverUrls}
+            readingProgress={readingProgress}
+            isSelectMode={isSelectMode}
+            selectedIds={selectedIds}
+            onToggleSelect={toggleSelect}
+            onContinue={(book) => navigate(readerPathForBook(book))}
+            bookPointerProps={handleBookPointerProps}
+          />
+        ) : viewMode === 'list' ? (
           <div className="flex flex-col">
             {displayedBooks.map((book) => {
               const isSelected = selectedIds.has(book.id);

@@ -180,6 +180,337 @@
     z-index: 1;
     border-radius: inherit;
   }
+
+  /* ── 书脊墙（Library 立体书架视图，design-tokens §2.7；3D 写法豁免见 §5）──
+     尺寸经 CSS 变量由 SpineShelfView 注入：--spine-w 书厚 / --spine-h 书高 /
+     --cover-w 展开封面宽 / --spine-c1 主色（内容衍生）/ --spine-ink 书脊文字色（RGB 三元组） */
+  .shelf-rack {
+    display: flex;
+    align-items: flex-end;
+    gap: 4px;
+    padding: 0 4px;
+  }
+
+  .shelf-board {
+    height: 9px;
+    margin: 0 -2px;
+    border-radius: 0 0 6px 6px;
+    flex-shrink: 0;
+    background: linear-gradient(180deg, rgb(var(--color-wood)), rgb(var(--color-wood-deep)));
+    box-shadow:
+      0 3px 7px rgb(24 20 16 / 0.18),
+      inset 0 1px 0 rgb(255 255 255 / 0.22);
+  }
+
+  .dark .shelf-board {
+    box-shadow:
+      0 3px 8px rgb(0 0 0 / 0.6),
+      inset 0 1px 0 rgb(255 255 255 / 0.07);
+  }
+
+  .shelf-slot {
+    position: relative;
+    flex: none;
+    width: var(--spine-w);
+    height: var(--spine-h);
+    /* 书位自带透视（不挂页面根：Library 页根有 fixed 弹层，祖先 transform 会改写 fixed 定位） */
+    perspective: 850px;
+    /* 页口纸色：配方作用域变量（纸页在暗色下仍保持纸感，不入全局色板，见 §2.7） */
+    --shelf-page: 250 248 244;
+    --shelf-page-line: 214 208 196;
+    z-index: 0;
+  }
+
+  .dark .shelf-slot {
+    --shelf-page: 214 205 188;
+    --shelf-page-line: 150 140 122;
+  }
+
+  .shelf-slot.is-open {
+    z-index: 6;
+  }
+
+  /* 默认朝读者的 2D 书脊：主色渐变 + 竖排书名 + 顶部在读进度线 */
+  .shelf-spine {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    padding: 0;
+    border-radius: 6px;
+    cursor: pointer;
+    writing-mode: vertical-rl;
+    color: rgb(var(--spine-ink));
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    background: linear-gradient(100deg, var(--spine-c2) 0%, var(--spine-c1) 30%, var(--spine-c1) 62%, var(--spine-c2) 100%);
+    box-shadow:
+      inset -1px 0 0 rgb(0 0 0 / 0.16),
+      inset 1.5px 0 2px rgb(255 255 255 / 0.1),
+      inset 0 0 0 1px rgb(var(--color-on-surface-faint) / 0.35);
+    transform-origin: left center;
+    transition: visibility 0s 0.48s;
+  }
+
+  /* 竖排书名截断：超高溢出省略（收藏角标与进度线各占上下两端） */
+  .shelf-spine-title {
+    max-height: calc(100% - 30px);
+    overflow: hidden;
+  }
+
+  .shelf-spine:focus-visible {
+    outline: 2px solid rgb(var(--color-seal));
+    outline-offset: 2px;
+  }
+
+  .shelf-slot.is-lean .shelf-spine {
+    transform: rotate(-6deg);
+    transform-origin: bottom left;
+    border-radius: 6px 3px 3px 6px;
+  }
+
+  .shelf-slot.is-open .shelf-spine {
+    visibility: hidden;
+    transition: none;
+  }
+
+  .shelf-spine-prog {
+    position: absolute;
+    top: 7px;
+    left: 4px;
+    height: 2.5px;
+    border-radius: 2px;
+    background: rgb(var(--spine-ink) / 0.92);
+    max-width: calc(100% - 8px);
+  }
+
+  .shelf-spine-fav {
+    position: absolute;
+    top: 5px;
+    left: 3px;
+    color: rgb(var(--spine-ink));
+  }
+
+  /* 真 3D 书盒：封面/封底/书脊侧面/页口四真面，绕书脊中轴转出；仅选中那本进合成层 */
+  .shelf-box {
+    position: absolute;
+    left: 0;
+    top: 0;
+    height: var(--spine-h);
+    width: var(--cover-w);
+    transform-style: preserve-3d;
+    transform-origin: calc(var(--spine-w) / 2) center;
+    transform: rotateY(90deg);
+    visibility: hidden;
+    transition:
+      transform 0.48s cubic-bezier(0.3, 0.8, 0.3, 1),
+      visibility 0s 0.48s;
+  }
+
+  .shelf-slot.is-open .shelf-box {
+    transform: rotateY(28deg);
+    visibility: visible;
+    transition:
+      transform 0.48s cubic-bezier(0.3, 0.8, 0.3, 1),
+      visibility 0s 0s;
+  }
+
+  .shelf-slot.is-lean.is-open .shelf-box {
+    transform: rotateY(28deg);
+  }
+
+  .shelf-box-face {
+    position: absolute;
+  }
+
+  /* 封面（前）：实封面图或排版兜底 */
+  .shelf-box-front {
+    all: unset;
+    position: absolute;
+    inset: 0;
+    display: block;
+    cursor: pointer;
+    transform: translateZ(calc(var(--spine-w) / 2));
+  }
+
+  .shelf-box-front:focus-visible {
+    outline: 2px solid rgb(var(--color-seal));
+    outline-offset: 2px;
+  }
+
+  .shelf-cover {
+    position: absolute;
+    inset: 0;
+    border-radius: 3px 6px 6px 3px;
+    overflow: hidden;
+    background: linear-gradient(165deg, var(--spine-c1), var(--spine-c2));
+    box-shadow:
+      inset 0 0 0 1px rgb(255 255 255 / 0.08),
+      inset -2px 0 6px rgb(0 0 0 / 0.18),
+      6px 10px 26px rgb(24 20 16 / 0.2);
+  }
+
+  .dark .shelf-cover {
+    box-shadow:
+      inset 0 0 0 1px rgb(255 255 255 / 0.08),
+      inset -2px 0 6px rgb(0 0 0 / 0.3),
+      6px 10px 26px rgb(0 0 0 / 0.55);
+  }
+
+  .shelf-cover-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  /* 排版兜底封面（无封面图）：横排书名 + 作者 */
+  .shelf-cover-title {
+    position: absolute;
+    left: 18px;
+    top: 20px;
+    right: 14px;
+    font-size: 19px;
+    font-weight: 700;
+    line-height: 1.32;
+    letter-spacing: 0.04em;
+    color: rgb(var(--spine-ink));
+  }
+
+  .shelf-cover-author {
+    position: absolute;
+    left: 18px;
+    bottom: 16px;
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    color: rgb(var(--spine-ink) / 0.72);
+  }
+
+  .shelf-cover-bar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 4px;
+    z-index: 2;
+    background: rgb(var(--color-seal));
+  }
+
+  /* 封底（后） */
+  .shelf-box-back {
+    inset: 0;
+    border-radius: 3px;
+    transform: rotateY(180deg) translateZ(calc(var(--spine-w) / 2));
+    background: linear-gradient(200deg, var(--spine-c2), color-mix(in srgb, var(--spine-c2) 78%, rgb(0 0 0)));
+  }
+
+  /* 书脊侧面：与 2D 书脊同款视觉；暗色提亮一档否则与封面同明度不可辨 */
+  .shelf-box-spineface {
+    top: 0;
+    left: 0;
+    height: 100%;
+    width: var(--spine-w);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    writing-mode: vertical-rl;
+    color: rgb(var(--spine-ink));
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    background: linear-gradient(100deg, var(--spine-c2) 0%, var(--spine-c1) 30%, var(--spine-c1) 62%, var(--spine-c2) 100%);
+    box-shadow:
+      inset -1px 0 0 rgb(0 0 0 / 0.22),
+      inset 1px 0 2px rgb(255 255 255 / 0.12),
+      inset 0 0 0 1px rgb(var(--color-on-surface-faint) / 0.35);
+    transform: translateX(calc(var(--spine-w) / -2)) rotateY(-90deg);
+  }
+
+  .dark .shelf-box-spineface {
+    background: linear-gradient(100deg, var(--spine-c2) 0%, color-mix(in srgb, var(--spine-c1) 50%, rgb(255 255 255)) 52%, var(--spine-c1) 100%);
+    box-shadow:
+      inset -1px 0 0 rgb(0 0 0 / 0.35),
+      inset 1px 0 2px rgb(255 255 255 / 0.18),
+      inset 0 0 0 1px rgb(var(--color-on-surface-faint) / 0.5);
+  }
+
+  /* 页口（右侧面）：纸页条纹，厚度的直接证据 */
+  .shelf-box-edge {
+    top: 2px;
+    right: 0;
+    height: calc(100% - 4px);
+    width: var(--spine-w);
+    border-radius: 2px;
+    transform: translateX(calc(var(--spine-w) / 2)) rotateY(90deg);
+    background:
+      linear-gradient(180deg, rgb(0 0 0 / 0.1), transparent 12%, transparent 88%, rgb(0 0 0 / 0.16)),
+      repeating-linear-gradient(90deg, var(--shelf-page) 0 1.3px, var(--shelf-page-line) 1.3px 2.3px);
+    box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.05);
+  }
+
+  .dark .shelf-box-edge {
+    width: calc(var(--spine-w) + 4px);
+  }
+
+  /* 展开落影：随封面加宽的接触影（暗色压重一档） */
+  .shelf-slot::after {
+    content: '';
+    position: absolute;
+    left: 6%;
+    right: 4%;
+    bottom: -3px;
+    height: 7px;
+    z-index: -1;
+    background: radial-gradient(50% 100% at 50% 0, rgb(24 20 16 / 0.1), transparent 76%);
+    transition: all 0.48s cubic-bezier(0.3, 0.8, 0.3, 1);
+  }
+
+  .dark .shelf-slot::after {
+    background: radial-gradient(50% 100% at 50% 0, rgb(0 0 0 / 0.34), transparent 76%);
+  }
+
+  .shelf-slot.is-open::after {
+    left: -4%;
+    right: calc(-1 * var(--cover-w) + var(--spine-w));
+    bottom: -7px;
+    height: 12px;
+    background: radial-gradient(50% 100% at 50% 0, rgb(24 20 16 / 0.2), transparent 78%);
+  }
+
+  .dark .shelf-slot.is-open::after {
+    background: radial-gradient(50% 100% at 50% 0, rgb(0 0 0 / 0.68), transparent 78%);
+  }
+
+  /* 展开后的信息条：书名·状态·继续阅读 */
+  .shelf-info {
+    position: absolute;
+    top: calc(100% + 9px);
+    left: 2px;
+    min-width: var(--cover-w);
+    opacity: 0;
+    transform: translateY(-4px);
+    pointer-events: none;
+    transition:
+      opacity 0.2s ease 0.22s,
+      transform 0.2s ease 0.22s;
+  }
+
+  .shelf-slot.is-open .shelf-info {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .shelf-box,
+    .shelf-slot::after,
+    .shelf-info {
+      transition: none;
+    }
+  }
 }
 
 /* 听书跟读：当前播报文本范围高亮（内联范围级，跨行断开时逐行保留圆角） */
