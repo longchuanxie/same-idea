@@ -3,7 +3,7 @@
 由 `node scripts/generate-test-fixtures.mjs` **确定性生成**（无网络/外部工具依赖，生成时自检 GBK 字节表）。修改生成器后重新运行即可刷新本目录。
 
 用途：
-1. **自动化回归**：`src/services/parsers/boundaryFixtures.test.ts` 直接以本目录文件驱动真实解析管线（31 用例，随 CI 运行）
+1. **自动化回归**：`src/services/parsers/boundaryFixtures.test.ts` 直接以本目录文件驱动真实解析管线（随 CI 运行）
 2. **手动 / 端到端导入测试**：在应用「导入」页选择本目录文件，验证完整用户旅程
 
 ## 漫画压缩包（comics/）
@@ -64,6 +64,28 @@
 | `minimal-1page.pdf` | 极简 1 页 | numPages = 1 |
 | `minimal-3pages.pdf` | 极简 3 页 | numPages = 3 |
 | `truncated-corrupt.pdf` | 截断损坏 | 解析报错而非挂起 |
+
+## FB2/FBZ（fb2/、fbz/）
+
+| 文件 | 边界场景 | 预期行为 |
+|------|----------|----------|
+| `fb2/basic.fb2` | 标准 FictionBook 2.0（title-info/coverpage/2 节带 title/1 内联图） | 导入 2 章（标题取节 `<title>`）、封面 PNG、阅读时标题+正文+`blob:` 图片 Markdown |
+| `fbz/basic.fbz` | zip 壳变体，STORE 未压缩（内含 `book.fb2`） | 自动解包，行为同上；原件按 `application/x-zip-compressed-fb2` 落库 |
+| `fbz/deflate.fbz` | zip 壳变体，DEFLATE 压缩（Calibre/FBReader 等真实工具普遍形态；首 8KB 嗅探不得到 `<FictionBook`） | 同上自动解包；判别必须走 FBZ_MIME 短路（isFb2Blob），无 MIME 时嗅探兜底对它不成立 |
+| `fb2/corrupt-not-xml.fb2` | 非 XML 文本冒充 | 导入**报错**（makeFB2 无 body 元素抛错） |
+| `fb2/empty-body.fb2` | 根元素在位但 body 无节 | 导入**报错**「FB2 内容为空」（防 0 字节封面默写入库） |
+
+## DOCX（docx/）
+
+mammoth 管线（语义 HTML→Markdown，Heading 1/2 → h1/h2 拆章）。生成时以
+mammoth 实转自检（2 个 h1 + 正文 + 内嵌图识别）。
+
+| 文件 | 边界场景 | 预期行为 |
+|------|----------|----------|
+| `docx/basic.docx` | Heading1×2 + Heading2 小节 + 正文 + v:imagedata 内嵌图 | 导入 2 章（空内容的「小节」章不建章）、封面取首张内嵌图、原件按 wordprocessingml MIME 落库；阅读时正文+`blob:` 图片 Markdown |
+| `docx/no-heading.docx` | 无任何 heading 纯段落（正文行含「第一章…」） | 拆章回退 TXT 章节规则 → 2 章 |
+| `docx/empty-body.docx` | body 只有空段落 | 导入**报错**「DOCX 内容为空」（防 0 字节封面默写入库） |
+| `docx/corrupt-not-zip.docx` | 非 zip 文本冒充 | 导入**报错**（mammoth 解包失败） |
 
 ## 多文件合并（multi-archive/）
 

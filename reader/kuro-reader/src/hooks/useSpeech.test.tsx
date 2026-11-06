@@ -7,6 +7,10 @@ import { noteTtsChunkStarted, setTtsHeartbeatMissedHandler } from '@/services/tt
 import type { TtsEngine, TtsSpeakHandlers } from '@/services/tts/types'
 import { useAppStore } from '@/stores/useAppStore'
 
+/** 停顿推进等待：块尾停顿按倍速缩放（window = 档位 / rate，实现侧 Math.round），
+ *  默认档 0.9x 下的实际窗口需按此换算——"档位-1ms 不推进"用例同理减 1 */
+const pauseWindow = (ms: number) => Math.round(ms / 0.9)
+
 // 兜底/无 Web Speech 场景会落到神经网络引擎：测试内一律让 piper 动态导入失败
 vi.mock('@mintplex-labs/piper-tts-web', () => {
   throw new Error('piper unavailable in test env')
@@ -94,6 +98,8 @@ const synth = {
 beforeEach(() => {
   spoken.length = 0;
   vi.clearAllMocks();
+  // 倍速偏好持久化隔离：每例从默认档（0.9x）起步，不读上一例的落盘值
+  localStorage.removeItem('kuro-reader-tts-rate');
   fakeEngineRef.current = null;
   fakeResolveRef.current = null;
   resetSingletonsMock.current = vi.fn();
@@ -357,7 +363,7 @@ describe('useSpeech', () => {
       act(() => finishCurrent());
       // 首块句号尾：句读停顿窗口内不推进
       expect(noteTtsChunkStarted).toHaveBeenCalledTimes(1);
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(noteTtsChunkStarted).toHaveBeenCalledTimes(2);
 
       // 恢复回调在 start 时挂载
@@ -380,7 +386,7 @@ describe('useSpeech', () => {
       act(() => result.current.start('甲'.repeat(199) + '。乙丙。'));
       // 块 1 完成（句读停顿窗口）→ 停顿走完进块 2
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(spoken).toHaveLength(before + 2);
 
       const recover = vi.mocked(setTtsHeartbeatMissedHandler).mock.calls.at(-1)?.[0] as () => boolean;
@@ -413,7 +419,7 @@ describe('useSpeech', () => {
       act(() => result.current.start('“今天天气真好。”他说。他走了出去。'));
       expect(spoken[0].pitch).toBeGreaterThan(1);
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS)); // 对话块尾闭引号吸收后按句号档
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS))); // 对话块尾闭引号吸收后按句号档
       expect(spoken[1].pitch).toBe(1);
     } finally {
       vi.useRealTimers();
@@ -433,17 +439,17 @@ describe('useSpeech', () => {
       const { result } = renderHook(() => useSpeech());
       act(() => result.current.start('他欲言又止……他走了出去。'));
       expect(spoken).toHaveLength(1);
-      // 省略号块播完：600ms 停顿窗口内不推进（299ms 也不推进）
+      // 省略号块播完：600ms 戏剧档停顿窗口内不推进（窗口-1ms 也不推进）
       act(() => finishCurrent());
       expect(spoken).toHaveLength(1);
-      act(() => vi.advanceTimersByTime(599));
+      act(() => vi.advanceTimersByTime(pauseWindow(600) - 1));
       expect(spoken).toHaveLength(1);
       act(() => vi.advanceTimersByTime(1));
       expect(spoken).toHaveLength(2);
       // 句号块播完：句读档停顿后收尾（末块停顿走完才 onFinished）
       act(() => finishCurrent());
       expect(spoken).toHaveLength(2);
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS - 1));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS) - 1));
       expect(result.current.speaking).toBe(true);
       act(() => vi.advanceTimersByTime(1));
       expect(result.current.speaking).toBe(false);
@@ -461,7 +467,7 @@ describe('useSpeech', () => {
       expect(spoken).toHaveLength(1);
       expect(spoken[0].text.endsWith('，')).toBe(true);
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(CLAUSE_PAUSE_MS - 1));
+      act(() => vi.advanceTimersByTime(pauseWindow(CLAUSE_PAUSE_MS) - 1));
       expect(spoken).toHaveLength(1);
       act(() => vi.advanceTimersByTime(1));
       expect(spoken).toHaveLength(2);
@@ -475,7 +481,8 @@ describe('useSpeech', () => {
     try {
       const { result } = renderHook(() => useSpeech());
       act(() => result.current.start('他欲言又止……他走了出去。'));
-      act(() => result.current.cycleRate()); // 1.25（重播当前块）
+      act(() => result.current.cycleRate()); // 0.9 → 1（重播当前块）
+      act(() => result.current.cycleRate()); // 1.25
       act(() => result.current.cycleRate()); // 1.5
       act(() => result.current.cycleRate()); // 2
       const restarts = spoken.length; // 每次倍速切换重播当前块各入队一条
@@ -508,17 +515,17 @@ describe('useSpeech', () => {
       expect(spoken).toHaveLength(1);
 
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS - 1));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS) - 1));
       expect(spoken).toHaveLength(1);
       act(() => vi.advanceTimersByTime(1));
       expect(spoken).toHaveLength(2);
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(spoken).toHaveLength(3);
       expect(onFinished).not.toHaveBeenCalled();
       act(() => finishCurrent());
       expect(onFinished).not.toHaveBeenCalled(); // 末块句号尾仍有句读停顿
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
 
       expect(onFinished).toHaveBeenCalledTimes(1);
       expect(result.current.speaking).toBe(false);
@@ -539,13 +546,13 @@ describe('useSpeech', () => {
       expect(spoken[0].text).toBe('甲'.repeat(199) + '。');
 
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(result.current.currentIndex).toBe(1);
       expect(result.current.currentChunkRange).toEqual({ start: 200, end: 203 });
       expect(spoken[1].text).toBe('乙丙。');
 
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(result.current.speaking).toBe(false);
       expect(result.current.currentChunkRange).toBeNull();
       expect(result.current.chunkCount).toBe(0);
@@ -564,7 +571,7 @@ describe('useSpeech', () => {
       expect(spoken[0].text).toBe('甲'.repeat(199) + '。');
 
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(result.current.currentChunkRange).toEqual({ start: 300, end: 303 });
       expect(spoken[1].text).toBe('乙丙。');
     } finally {
@@ -626,7 +633,7 @@ describe('useSpeech', () => {
       act(() => result.current.resume());
       // 恢复后当前块播完 → onend 迟到送达 → 句读停顿窗口 → 下一块
       act(() => first.onend?.());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
 
       expect(spoken).toHaveLength(2);
       expect(result.current.speaking).toBe(true);
@@ -647,7 +654,7 @@ describe('useSpeech', () => {
       act(() => result.current.resume());
       act(() => first.onend?.());
       expect(onFinished).not.toHaveBeenCalled(); // 末块句读停顿窗口
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
 
       expect(onFinished).toHaveBeenCalledTimes(1);
       expect(result.current.speaking).toBe(false);
@@ -697,7 +704,7 @@ describe('useSpeech', () => {
       expect(spoken).toHaveLength(before);
 
       act(() => finishCurrent());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(result.current.speaking).toBe(false); // 单块正常收尾，无跳块
     } finally {
       vi.useRealTimers();
@@ -711,10 +718,10 @@ describe('useSpeech', () => {
       act(() => result.current.start('他欲言又止……他走了。'));
       act(() => finishCurrent()); // 600ms 窗口
       act(() => result.current.pause());
-      act(() => result.current.cycleRate()); // 1 → 1.25，置 pendingRateRestart
+      act(() => result.current.cycleRate()); // 0.9 → 1，置 pendingRateRestart
       act(() => result.current.resume()); // 补推路径消费 pendingRateRestart：直接以新倍速推进
       expect(spoken).toHaveLength(2);
-      expect(spoken[1].rate).toBe(1.25);
+      expect(spoken[1].rate).toBe(1);
       expect(result.current.paused).toBe(false);
     } finally {
       vi.useRealTimers();
@@ -731,14 +738,35 @@ describe('useSpeech', () => {
     // 暂停中不出声：不重建 utterance、保持暂停态
     expect(spoken.length).toBe(before);
     expect(result.current.paused).toBe(true);
-    expect(result.current.rate).toBe(1.25);
+    expect(result.current.rate).toBe(1);
 
     act(() => result.current.resume());
     // resume 以新倍速重播当前块：新 utterance 立即入队（cancel 内部的
     // synth.resume 解冻不在此断言——那是 WebSpeech 的既有 workaround）
     expect(spoken.length).toBe(before + 1);
-    expect(spoken[spoken.length - 1].rate).toBe(1.25);
+    expect(spoken[spoken.length - 1].rate).toBe(1);
     expect(result.current.paused).toBe(false);
+  });
+
+  it('默认倍速 0.9x（听书舒适档）；cycleRate 落盘，下次会话续用', () => {
+    const first = renderHook(() => useSpeech());
+    expect(first.result.current.rate).toBe(0.9);
+    act(() => first.result.current.cycleRate());
+    expect(localStorage.getItem('kuro-reader-tts-rate')).toBe('1');
+    first.unmount();
+
+    // 新会话从落盘值起步，循环序也在档位表内继续
+    const second = renderHook(() => useSpeech());
+    expect(second.result.current.rate).toBe(1);
+    act(() => second.result.current.cycleRate());
+    expect(second.result.current.rate).toBe(1.25);
+    second.unmount();
+  });
+
+  it('非法落盘值回落默认档', () => {
+    localStorage.setItem('kuro-reader-tts-rate', '3.7');
+    const { result } = renderHook(() => useSpeech());
+    expect(result.current.rate).toBe(0.9);
   });
 
   it('cycleRate rotates rates and restarts current chunk', () => {
@@ -747,10 +775,10 @@ describe('useSpeech', () => {
     const before = spoken.length;
 
     act(() => result.current.cycleRate());
-    expect(result.current.rate).toBe(1.25);
+    expect(result.current.rate).toBe(1);
     // 重启当前分块：新 utterance 入队
     expect(spoken.length).toBe(before + 1);
-    expect(spoken[spoken.length - 1].rate).toBe(1.25);
+    expect(spoken[spoken.length - 1].rate).toBe(1);
   });
 
   it('多音字纠音：送引擎文本为替换串，高亮范围仍是原文偏移', () => {
@@ -875,7 +903,7 @@ describe('useSpeech prepare 预合成契约（注入带 prepare 的假引擎）'
       // 推进到第二块：speak 收到与 prepare 逐字节相同的字符串
       const handlers = engine.speak.mock.calls[0][2] as TtsSpeakHandlers;
       act(() => handlers.onDone());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(engine.speak).toHaveBeenCalledTimes(2);
       expect(engine.speak.mock.calls[1][0]).toBe(preparedText);
     } finally {
@@ -991,14 +1019,14 @@ describe('useSpeech 块终态看门狗与 poke 分级（挂死解堵）', () => 
 
       // 先推进一块（index 前进），再注入两次：计数清零重计，远不到阈值
       act(() => handlersLog[0].onDone());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       act(() => { expect(recover()).toBe(true); });
       act(() => { expect(recover()).toBe(true); });
       expect(resetSingletonsMock.current).not.toHaveBeenCalled();
 
       // 第二块播完自然收尾（无升级无残留）
       act(() => handlersLog[handlersLog.length - 1].onDone());
-      act(() => vi.advanceTimersByTime(SENTENCE_PAUSE_MS));
+      act(() => vi.advanceTimersByTime(pauseWindow(SENTENCE_PAUSE_MS)));
       expect(resetSingletonsMock.current).not.toHaveBeenCalled();
       expect(result.current.speaking).toBe(false);
     } finally {
@@ -1037,8 +1065,8 @@ describe('useSpeech 块终态看门狗与 poke 分级（挂死解堵）', () => 
     expect(engine.speak).toHaveBeenCalledTimes(1);
 
     act(() => result.current.cycleRate());
-    expect(result.current.rate).toBe(1.25);
-    expect(setRate).toHaveBeenCalledWith(1.25);
+    expect(result.current.rate).toBe(1);
+    expect(setRate).toHaveBeenCalledWith(1);
     // 直播放变速生效：不取消不重播
     expect(engine.speak).toHaveBeenCalledTimes(1);
     expect(engine.cancel).not.toHaveBeenCalled();

@@ -181,4 +181,27 @@ describe('OriginalTextView', () => {
     act(() => { clickHandlers[0]({ target: null, clientX: 200 }) })
     expect(onToggleUi).toHaveBeenCalled()
   })
+
+  it('open/init 失败回调 onOpenError，不静默吞掉（外层借此渲染错误占位）', async () => {
+    viewMocks.open.mockRejectedValueOnce(new Error('损坏的 EPUB'))
+    const onOpenError = vi.fn()
+    const apiRef: { current: import('./OriginalTextView').OriginalTextApi | null } = { current: null }
+    render(
+      <OriginalTextView
+        blob={new Blob(['bad'])}
+        initialFraction={null}
+        background="#fff"
+        color="#111"
+        onRelocate={vi.fn()}
+        onToggleUi={vi.fn()}
+        apiRef={apiRef}
+        onOpenError={onOpenError}
+      />
+    )
+    await act(async () => { await Promise.resolve() })
+    expect(onOpenError).toHaveBeenCalledTimes(1)
+    expect((onOpenError.mock.calls[0][0] as Error).message).toBe('损坏的 EPUB')
+    // 打开失败不暴露翻页 API
+    expect(apiRef.current).toBeNull()
+  })
 })

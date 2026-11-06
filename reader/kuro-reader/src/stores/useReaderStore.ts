@@ -45,6 +45,8 @@ interface ReaderState {
   nextChapterPrefetch: AdjacentChapterPrefetch | null;
   /** 上一章尾部预取（水平回翻跨章用） */
   prevChapterPrefetch: AdjacentChapterPrefetch | null;
+  /** 页加载失败集合的版本号：failedPages 是模块级 Set 不进 state，组件订阅本号感知变化重渲染 */
+  failedPagesVersion: number;
 
   openBook: (bookId: string, chapterId?: string, startPage?: number) => Promise<void>;
   openChapter: (chapterId: string, startPage?: number) => Promise<void>;
@@ -54,6 +56,10 @@ interface ReaderState {
   promoteToNextChapter: (startPage?: number) => boolean;
   loadPage: (pageIndex: number) => Promise<void>;
   loadPageSync: (pageIndex: number) => void;
+  /** 该页是否在失败集合（配合 failedPagesVersion 订阅使用） */
+  isPageFailed: (pageIndex: number) => boolean;
+  /** 重试加载失败页：移出失败集合并重新装载 */
+  retryPage: (pageIndex: number) => void;
   ensurePagesAround: (centerPage: number, radius: number) => void;
   nextPage: () => void;
   prevPage: () => void;
@@ -132,6 +138,7 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
   bookCache: {},
   nextChapterPrefetch: null,
   prevChapterPrefetch: null,
+  failedPagesVersion: 0,
 
   openBook: async (bookId, chapterId, startPage) => {
     const currentCall = ++openBookCounter;
@@ -204,7 +211,7 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
       failedPages.clear();
 
       const initialUrls: (string | null)[] = new Array(pageCount).fill(null);
-      set({
+      set((state) => ({
         currentBookId: bookId,
         currentChapterId: resolvedChapterId,
         currentPage: resolvedStartPage,
@@ -212,7 +219,8 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
         pageUrls: initialUrls,
         chapterTitle: title,
         chapters,
-      });
+        failedPagesVersion: state.failedPagesVersion + 1,
+      }));
 
       const center = resolvedStartPage - 1;
       const criticalPages: Promise<void>[] = [];
@@ -271,10 +279,19 @@ export const useReaderStore = create<ReaderState>()((set, get) => ({
         }
       } else {
         failedPages.add(pageIndex);
+        set((state) => ({ failedPagesVersion: state.failedPagesVersion + 1 }));
       }
     } finally {
       loadingPages.delete(pageIndex);
     }
+  },
+
+  isPageFailed: (pageIndex) => failedPages.has(pageIndex),
+
+  retryPage: (pageIndex) => {
+    if (!failedPages.delete(pageIndex)) return;
+    set((state) => ({ failedPagesVersion: state.failedPagesVersion + 1 }));
+    get().loadPageSync(pageIndex);
   },
 
   loadPageSync: (pageIndex) => {

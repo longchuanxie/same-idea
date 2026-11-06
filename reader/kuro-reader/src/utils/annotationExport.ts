@@ -1,5 +1,9 @@
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
+
 import { t } from '@/i18n';
 import type { Annotation, AnnotationStyle } from '@/types'
+import { isNativePlatform } from '@/utils/capacitor';
+import { toast } from '@/utils/toast';
 
 const CONTEXT_HEADER_SEPARATOR = '---';
 
@@ -197,8 +201,26 @@ export function sanitizeFileName(name: string): string {
   return cleaned.slice(0, FILE_NAME_MAX_CHARS) || 'untitled';
 }
 
-/** 触发浏览器下载文本文件 */
-export function downloadTextFile(filename: string, content: string, mime = 'text/markdown'): void {
+/** 触发文本文件导出。Web 走浏览器下载；原生平台（Android/iOS）写公共 Documents 目录——
+ *  Android WebView 不处理 blob 下载（点击后无文件、无报错、无任何反馈），必须原生落盘。
+ *  成功/失败均在本函数内 toast 反馈，调用方无需自行处理。 */
+export async function downloadTextFile(filename: string, content: string, mime = 'text/markdown'): Promise<void> {
+  if (isNativePlatform()) {
+    try {
+      await Filesystem.writeFile({
+        path: filename,
+        data: content,
+        directory: Directory.Documents,
+        // 字符串数据必须显式声明 UTF-8：缺省时插件把 data 当 base64 解码，写出毒文件
+        encoding: Encoding.UTF8,
+      });
+      toast(t('已导出到「Documents/{{arg1}}」', { arg1: filename }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      toast(t('导出失败：{{arg1}}', { arg1: message }));
+    }
+    return;
+  }
   const blob = new Blob([content], { type: `${mime};charset=utf-8` });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -206,6 +228,7 @@ export function downloadTextFile(filename: string, content: string, mime = 'text
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+  toast(t('已导出'));
 }
 
 /** 一站式导出：构建 Markdown 并触发下载 */

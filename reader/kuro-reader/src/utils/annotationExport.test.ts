@@ -1,7 +1,8 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 
 import type { Annotation } from '@/types'
-import { buildAnnotationMarkdown, buildMultiBookMarkdown, sanitizeFileName } from '@/utils/annotationExport'
+import { buildAnnotationMarkdown, buildMultiBookMarkdown, downloadTextFile, sanitizeFileName } from '@/utils/annotationExport'
+import { TOAST_EVENT, type ToastPayload } from '@/utils/toast'
 
 const makeAnnotation = (overrides: Partial<Annotation>): Annotation => ({
   id: 'a1',
@@ -119,6 +120,32 @@ describe('sanitizeFileName', () => {
   it('caps length and falls back to untitled', () => {
     expect(sanitizeFileName('长'.repeat(80)).length).toBe(50)
     expect(sanitizeFileName('///')).toBe('untitled')
+  })
+})
+
+describe('downloadTextFile（Web 分支）', () => {
+  it('走浏览器下载（blob + a[download]）并 toast 已导出', async () => {
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: vi.fn(() => 'blob:mock'),
+      revokeObjectURL,
+    })
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const messages: string[] = []
+    const listener = (e: Event) => messages.push((e as CustomEvent<ToastPayload>).detail.message)
+    window.addEventListener(TOAST_EVENT, listener)
+
+    try {
+      await downloadTextFile('摘抄墙.md', '内容')
+      expect(clickSpy).toHaveBeenCalledTimes(1)
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock')
+      expect(messages).toContain('已导出')
+    } finally {
+      window.removeEventListener(TOAST_EVENT, listener)
+      clickSpy.mockRestore()
+      vi.unstubAllGlobals()
+    }
   })
 })
 

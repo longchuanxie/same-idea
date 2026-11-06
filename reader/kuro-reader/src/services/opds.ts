@@ -35,6 +35,10 @@ const IMAGE_REL = 'http://opds-spec.org/image';
 /** MIME 类型 → 书籍文件扩展名（下载命名与 parser 分派依赖扩展名） */
 const MIME_EXTENSIONS: Record<string, string> = {
   'application/epub+zip': '.epub',
+  'application/x-mobipocket-ebook': '.mobi',
+  'application/x-fictionbook+xml': '.fb2',
+  'application/x-zip-compressed-fb2': '.fbz',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
   'application/pdf': '.pdf',
   'application/zip': '.cbz',
   'application/x-cbz': '.cbz',

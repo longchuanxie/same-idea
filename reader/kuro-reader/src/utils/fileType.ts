@@ -18,6 +18,17 @@ export const MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set(['.md', '.markdo
 
 export const EPUB_EXTENSIONS: ReadonlySet<string> = new Set(['.epub'])
 
+/** mobi 家族（与 MobiParser 的 MOBI_FILE_PATTERN 同一支持范围：.mobi/.azw/.azw3/.prc） */
+export const MOBI_EXTENSIONS: ReadonlySet<string> = new Set(['.mobi', '.azw', '.azw3', '.prc'])
+
+/** FictionBook 2.0：.fb2 纯 XML 与 .fbz（zip 壳内含 .fb2）同批放行——
+ *  foliate makeBook 的 zip 分流对 .fbz 有现成分支（view.js isFBZ），只放 .fb2 会出现
+ *  「同名内容两种判定」的不一致（zip 魔数走 isFBZ，非 zip 走 isFB2） */
+export const FB2_EXTENSIONS: ReadonlySet<string> = new Set(['.fb2', '.fbz'])
+
+/** Office Open XML 文字文档（Word）：mammoth 语义 HTML 管线，无原版式 */
+export const DOCX_EXTENSIONS: ReadonlySet<string> = new Set(['.docx'])
+
 export function getFileExtension(name: string): string {
   const dot = name.lastIndexOf('.')
   return dot >= 0 ? name.substring(dot).toLowerCase() : ''
@@ -47,8 +58,25 @@ export function isEpubFile(name: string): boolean {
   return EPUB_EXTENSIONS.has(getFileExtension(name))
 }
 
+export function isFb2File(name: string): boolean {
+  return FB2_EXTENSIONS.has(getFileExtension(name))
+}
+
+export function isDocxFile(name: string): boolean {
+  return DOCX_EXTENSIONS.has(getFileExtension(name))
+}
+
 export function isSupportedBookFile(name: string): boolean {
-  return isArchiveFile(name) || isPdfFile(name) || isTextFile(name) || isMarkdownFile(name) || isEpubFile(name)
+  return (
+    isArchiveFile(name) ||
+    isPdfFile(name) ||
+    isTextFile(name) ||
+    isMarkdownFile(name) ||
+    isEpubFile(name) ||
+    isFb2File(name) ||
+    isDocxFile(name) ||
+    MOBI_EXTENSIONS.has(getFileExtension(name))
+  )
 }
 
 /**
@@ -60,6 +88,21 @@ export function guessBookMimeType(name: string): string {
   switch (ext) {
     case '.epub':
       return 'application/epub+zip'
+    case '.fb2':
+      // 与 Fb2Parser 落库的 textFile type 保持一致；阅读期另可嗅探 <FictionBook 根元素
+      return 'application/x-fictionbook+xml'
+    case '.fbz':
+      // zip 壳 FB2：foliate 原版式按此 MIME 命中 isFBZ 分支
+      return 'application/x-zip-compressed-fb2'
+    case '.docx':
+      // 与 DocxParser 落库的 textFile type 保持一致；阅读期 MIME 缺失时另嗅探 zip 内 word/document.xml
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    case '.mobi':
+    case '.azw':
+    case '.azw3':
+    case '.prc':
+      // 与 MobiParser 落库的 textFile type（mobiParser.ts:66）保持一致；阅读期另靠 BOOKMOBI 魔数判别
+      return 'application/x-mobipocket-ebook'
     case '.md':
     case '.markdown':
       return 'text/markdown'

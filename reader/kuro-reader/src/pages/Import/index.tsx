@@ -13,6 +13,8 @@ import { useLibraryStore } from '@/stores/useLibraryStore';
 import { sanitizeFileName } from '@/utils/annotationExport';
 import { isNativePlatform } from '@/utils/capacitor';
 import { extractArchiveChapterInfo } from '@/utils/comicChapterSplit';
+import { extractTitleFromFileName } from '@/utils/extractTitle';
+import { isArchiveFile } from '@/utils/fileType';
 import { toast } from '@/utils/toast';
 const SUPPORTED_EXTENSIONS = APP_CONFIG.supportedFormats;
 const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.img'];
@@ -111,6 +113,52 @@ export const ImportPage: React.FC = () => {
             toast(decision === 'replace' ? t('《{{book}}》已更新到新文件内容', { book: book.title }) : t('《{{book}}》已另藏一本', { book: book.title }));
         }
     };
+    /** 散文件多选批量导入：全压缩包走合并/特藏室，其余逐本入藏（撞书计跳过不弹窗），末尾汇总播报 */
+    const importLooseFiles = useCallback(async (picked: File[]) => {
+        const files = picked.filter((f) => isSupportedFile(f.name) && f.size <= APP_CONFIG.maxFileSize);
+        if (files.length === 0) {
+            toast(COPY.importRejected.pickNoValidFiles);
+            return;
+        }
+        const archives = files.filter((f) => isArchiveFile(f.name));
+        const looseBooks = files.filter((f) => !isArchiveFile(f.name));
+
+        // 全是压缩包（≥2）：章节命名 → 合并为一本书多章；否则一包一书进特藏室
+        if (looseBooks.length === 0 && archives.length >= 2) {
+            const mergeable = archives.every((f) => extractArchiveChapterInfo(f.name) !== null);
+            if (mergeable) {
+                const book = await importArchivesAsBook(archives, extractTitleFromFileName(archives[0].name), importOpts);
+                if (book) setImportResult({ type: 'book', title: book.title, id: book.id });
+                return;
+            }
+            const subLibrary = await importArchivesAsSubLibrary(archives, t('多选导入'), importOpts);
+            if (subLibrary) {
+                setImportResult({ type: 'sublibrary', title: subLibrary.name, id: subLibrary.id, count: subLibrary.bookIds.length });
+            }
+            return;
+        }
+
+        // 混合或纯书类：逐本入藏（onCollision: skip 撞书静默跳过，弹窗会打断批次）
+        let imported = 0;
+        const skipped: string[] = [];
+        const failed: string[] = [];
+        for (const file of files) {
+            const book = await importFile(file, { ...(importOpts ?? {}), onCollision: 'skip' });
+            if (book) {
+                imported++;
+                setImportResult({ type: 'book', title: book.title, id: book.id });
+            } else {
+                const storeError = useLibraryStore.getState().error ?? '';
+                if (storeError.includes('已存在')) skipped.push(file.name);
+                else failed.push(file.name);
+            }
+        }
+        toast(t('已入藏 {{imported}} 本，跳过已有 {{skipped}} 本，失败 {{failed}} 本', {
+            imported,
+            skipped: skipped.length,
+            failed: failed.length,
+        }));
+    }, [importFile, importArchivesAsBook, importArchivesAsSubLibrary, importOpts]);
     const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const files = e.target.files;
         if (!files || files.length === 0)
@@ -134,13 +182,14 @@ export const ImportPage: React.FC = () => {
         else {
             const imageFiles = Array.from(files).filter((f) => isImageFile(f.name));
             if (imageFiles.length === 0) {
-                toast(COPY.importRejected.pickNoValidFiles);
-                return;
+                // 散文件多选（书/压缩包混合）：逐本/整批入藏
+                await importLooseFiles(Array.from(files));
+            } else {
+                const folderName = imageFiles[0].webkitRelativePath?.split('/')[0] || t('未命名文件夹');
+                const book = await importFolder(imageFiles, folderName, importOpts);
+                if (book)
+                    setImportResult({ type: 'book', title: book.title, id: book.id });
             }
-            const folderName = imageFiles[0].webkitRelativePath?.split('/')[0] || t('未命名文件夹');
-            const book = await importFolder(imageFiles, folderName, importOpts);
-            if (book)
-                setImportResult({ type: 'book', title: book.title, id: book.id });
         }
         if (fileInputRef.current)
             fileInputRef.current.value = '';
@@ -200,7 +249,8 @@ export const ImportPage: React.FC = () => {
         try {
             setImportResult(null);
             const result = await FilePicker.pickFiles({
-                multiple: false,
+                // 多选已放开（原生插件 EXTRA_ALLOW_MULTIPLE 一直支持）：一次圈定多本书/多话漫画
+                multiple: true,
                 mimeTypes: [
                     'application/zip',
                     'application/x-zip-compressed',
@@ -216,10 +266,32 @@ export const ImportPage: React.FC = () => {
                     'text/markdown',
                     'text/x-markdown',
                     'application/epub+zip',
+                    // FB2/fbz 标准 MIME：缺失会在选择器中被禁用（.fb2 的真机映射待验证，octet-stream 兜底按 accept 判例故意不写）
+                    'application/x-fictionbook+xml',
+                    'application/x-zip-compressed-fb2',
+                    // DOCX 标准 MIME：缺失会在选择器中被禁用（octet-stream 兜底按 accept 判例故意不写）
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    // mobi 家族标准 MIME：缺失会在选择器中被禁用（azw/azw3/prc 的真机映射待验证，octet-stream 兜底按 accept 判例故意不写）
+                    'application/x-mobipocket-ebook',
                 ],
             });
             if (result.files.length === 0)
                 return;
+            if (result.files.length > 1) {
+                const fileResults = await Promise.allSettled(result.files.map((f) => pathToFile(f.path, f.name, f.mimeType)));
+                const allFiles = fileResults
+                    .filter((r): r is PromiseFulfilledResult<File> => r.status === 'fulfilled')
+                    .map((r) => r.value);
+                if (allFiles.length === 0) {
+                    toast(t('读取所选文件失败，请重试或换个位置'));
+                    return;
+                }
+                if (fileResults.some((r) => r.status === 'rejected')) {
+                    toast(t('有 {{arg1}} 个文件读取失败，已跳过', { arg1: fileResults.length - allFiles.length }));
+                }
+                await importLooseFiles(allFiles);
+                return;
+            }
             const pickedFile = result.files[0];
             let file: File;
             try {
@@ -241,7 +313,7 @@ export const ImportPage: React.FC = () => {
         catch {
             // 选择器取消/不可用：无事发生
         }
-    }, [importFile, importOpts]);
+    }, [importFile, importOpts, importLooseFiles]);
     const handleNativeFolderPick = useCallback(async () => {
         if (!isNativePlatform()) {
             folderInputRef.current?.click();
@@ -298,7 +370,8 @@ export const ImportPage: React.FC = () => {
     return (<div className="w-full max-w-max-width-content px-margin-mobile md:px-margin-desktop pt-12 md:pt-24 flex flex-col gap-12">
       {/* accept 过滤故意不用：WebView 会把扩展名转 MIME，Android 无 mobi/azw3 映射的格式在选择器里被禁用不可选；
             支持范围由 SUPPORTED_EXTENSIONS 在选中后校验（不支持的报「不支持的文件格式」） */}
-      <input ref={fileInputRef} type="file" onChange={handleFileSelect} className="hidden"/>
+      {/* multiple 放开散文件多选（多图仍走文件夹合并流；书籍/压缩包走批量导入 */}
+      <input ref={fileInputRef} type="file" multiple onChange={handleFileSelect} className="hidden"/>
       <input ref={folderInputRef} type="file" onChange={handleFolderSelect} {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} className="hidden"/>
 
       <section className="flex flex-col gap-2">

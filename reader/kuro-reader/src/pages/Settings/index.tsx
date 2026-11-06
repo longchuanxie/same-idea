@@ -39,6 +39,7 @@ import { useAppStore } from '@/stores/useAppStore';
 import { useLibraryStore } from '@/stores/useLibraryStore';
 import { useStatsStore } from '@/stores/useStatsStore';
 import type { Annotation, Bookmark, KnowledgeArtifact, PaperType, ReadingProgress, ReviewCard, UserSettings, VocabEntry } from '@/types';
+import { downloadTextFile } from '@/utils/annotationExport';
 import { stripSensitiveSettings } from '@/utils/backupSettings';
 import { isNativePlatform } from '@/utils/capacitor';
 import {
@@ -268,24 +269,21 @@ export const SettingsPage: React.FC = () => {
       vocabEntries,
       reviewCards,
     };
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `kuro-reader-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    // 原生端走 Documents 落盘（Android WebView 不支持 blob 下载），Web 端走浏览器下载
+    await downloadTextFile(
+      `kuro-reader-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      JSON.stringify(data, null, 2),
+      'application/json'
+    );
   };
 
   /** 使用信号导出：本地计数（回原文/节拍/替换），给路线图验证信号用的诊断文件 */
   const handleExportUsageSignals = () => {
-    const blob = new Blob([exportUsageSignalsJson()], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `kuro-reader-usage-signals-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    void downloadTextFile(
+      `kuro-reader-usage-signals-${new Date().toISOString().slice(0, 10)}.json`,
+      exportUsageSignalsJson(),
+      'application/json'
+    );
   };
 
   const [pendingBackup, setPendingBackup] = useState<PendingBackup | null>(null);

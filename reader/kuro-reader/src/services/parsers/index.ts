@@ -1,5 +1,7 @@
 import { ComicArchiveParser } from './comicArchiveParser'
+import { DocxParser } from './docxParser'
 import { EpubParser } from './epubParser'
+import { Fb2Parser } from './fb2Parser'
 import { MobiParser } from './mobiParser'
 import { PdfParser } from './pdfParser'
 import { TextParser } from './textParser'
@@ -15,6 +17,8 @@ const parsers: BookParser[] = [
   new PdfParser(),
   new EpubParser(),
   new MobiParser(),
+  new Fb2Parser(),
+  new DocxParser(),
   new TextParser(),
 ]
 
@@ -30,7 +34,9 @@ export function getParserForFile(input: { name: string }): BookParser | null {
 
 export type { BookParser, ParsedBook, ParsedTextBook, ParserProgressCallback } from './types'
 export { ComicArchiveParser } from './comicArchiveParser'
+export { DocxParser } from './docxParser'
 export { EpubParser } from './epubParser'
+export { Fb2Parser } from './fb2Parser'
 export { MobiParser } from './mobiParser'
 export { PdfParser } from './pdfParser'
 export { TextParser } from './textParser'

@@ -1,5 +1,5 @@
 /**
- * 原版式正文视图：foliate-js `<foliate-view>` 的 React 封装（EPUB/MOBI 保真渲染）。
+ * 原版式正文视图：foliate-js `<foliate-view>` 的 React 封装（EPUB/MOBI/FB2 保真渲染）。
  *
  * 渲染原始文件（作者 CSS/绕排/SVG/表格全保留），CSS 多栏分页，触摸滑动翻页走
  * foliate 自带手势。Kuro 侧职责：
@@ -22,6 +22,8 @@ interface FoliateView extends HTMLElement {
   next(): Promise<void>
   prev(): Promise<void>
   goToFraction(fraction: number): Promise<void>
+  /** 分页渲染器（foliate-paginator/fxl）：setStyles 当前章立即生效 + 后续章节自动重放 */
+  renderer?: { setStyles?: (css: string) => void }
 }
 
 export interface OriginalTextLocation {
@@ -39,12 +41,21 @@ export interface OriginalTextViewProps {
   blob: Blob
   /** 打开后的起始位置（全书比例）；null/0 从头读 */
   initialFraction: number | null
-  /** 阅读器纸色（注入章节文档底色；变化只影响后载章节，不重挂整书） */
+  /** 阅读器纸色（注入章节文档底色；变化热更新当前章，不重挂整书） */
   background: string
   color: string
+  /** 纸型插图滤镜（夜读纸等暗纸型压暗插图；空串/undefined 不注入） */
+  imageFilter?: string
   onRelocate: (location: OriginalTextLocation) => void
   onToggleUi: () => void
   apiRef: MutableRefObject<OriginalTextApi | null>
+  /** open/init 失败回调（损坏文件等）：外层借此渲染错误占位，否则主区纯白屏 */
+  onOpenError?: (error: unknown) => void
+}
+
+/** 主题注入 CSS：底色/墨色 +（暗纸型）插图压暗。不带 important——作者显式样式优先（保真原则） */
+function buildThemeCss(background: string, color: string, imageFilter?: string): string {
+  return `html { background: ${background}; color: ${color}; }${imageFilter ? ` img { filter: ${imageFilter}; }` : ''}`
 }
 
 /** 点击翻页区宽度比例（与重排版模式 getPaginatedTapAction 的左右区语义一致） */
@@ -55,18 +66,23 @@ export const OriginalTextView: FC<OriginalTextViewProps> = ({
   initialFraction,
   background,
   color,
+  imageFilter,
   onRelocate,
   onToggleUi,
   apiRef,
+  onOpenError,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null)
+  const viewRef = useRef<FoliateView | null>(null)
   // 回调/主题色经 ref 保持监听器闭包新鲜（主题切换不重挂整书）
   const onRelocateRef = useRef(onRelocate)
   onRelocateRef.current = onRelocate
   const onToggleUiRef = useRef(onToggleUi)
   onToggleUiRef.current = onToggleUi
-  const themeRef = useRef({ background, color })
-  themeRef.current = { background, color }
+  const onOpenErrorRef = useRef(onOpenError)
+  onOpenErrorRef.current = onOpenError
+  const themeRef = useRef({ background, color, imageFilter })
+  themeRef.current = { background, color, imageFilter }
 
   useEffect(() => {
     const container = containerRef.current
@@ -88,7 +104,7 @@ export const OriginalTextView: FC<OriginalTextViewProps> = ({
       if (!doc?.head) return
       const { background: bg, color: fg } = themeRef.current
       const style = doc.createElement('style')
-      style.textContent = `html { background: ${bg}; color: ${fg}; }`
+      style.textContent = buildThemeCss(bg, fg, themeRef.current.imageFilter)
       doc.head.appendChild(style)
       doc.addEventListener('click', (clickEvent) => {
         const target = clickEvent.target as HTMLElement | null
@@ -105,12 +121,18 @@ export const OriginalTextView: FC<OriginalTextViewProps> = ({
     view.addEventListener('relocate', handleRelocate)
     view.addEventListener('load', handleLoad)
     container.appendChild(view)
+    viewRef.current = view
 
     void (async () => {
       try {
         // foliate 的 makeBook 按扩展名分流（isCBZ/isFB2 解构 file.name）：裸 Blob 没有
-        // name 会在第一道判断崩溃，必须包成 File；EPUB 名走 zip 内容判定，MOBI 走魔数
-        await view.open(new File([blob], 'book.epub', { type: blob.type }))
+        // name 会在第一道判断崩溃，必须包成 File；EPUB 名走 zip 内容判定，MOBI 走魔数。
+        // FB2/fbz 是扩展名/MIME 驱动格式（view.js isFB2/isFBZ），沿用 EPUB 名会落
+        // UnsupportedTypeError——按落库 MIME 派生文件名（MIME 由导入期 Fb2Parser 归一）
+        const fileName = blob.type === 'application/x-zip-compressed-fb2'
+          ? 'book.fbz'
+          : blob.type === 'application/x-fictionbook+xml' ? 'book.fb2' : 'book.epub';
+        await view.open(new File([blob], fileName, { type: blob.type }))
         if (cancelled) return
         apiRef.current = {
           next: () => void view.next(),
@@ -126,12 +148,14 @@ export const OriginalTextView: FC<OriginalTextViewProps> = ({
         )
       } catch (error) {
         console.error('[OriginalTextView] 打开原版式书籍失败', error)
+        onOpenErrorRef.current?.(error)
       }
     })()
 
     return () => {
       cancelled = true
       apiRef.current = null
+      viewRef.current = null
       view.removeEventListener('relocate', handleRelocate)
       view.removeEventListener('load', handleLoad)
       view.remove()
@@ -139,6 +163,14 @@ export const OriginalTextView: FC<OriginalTextViewProps> = ({
     // blob 是唯一重挂维度：换书才整书重开；初始位置只消费一次，主题色经 ref 热更新
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [blob])
+
+  // 切纸色/纸型热更新：foliate setStyles 对当前章立即生效、后续章节自动重放
+  // （paginator 内置 #styles 重放），修复「主题变化只影响后载章节」的旧边界
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    view.renderer?.setStyles?.(buildThemeCss(background, color, imageFilter))
+  }, [background, color, imageFilter])
 
   return <div ref={containerRef} className="h-full w-full" />
 }

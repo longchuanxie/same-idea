@@ -55,6 +55,11 @@ import {
   type SplitMeasureContext,
 } from '@/services/pagination/markdownBlockPagination';
 import {
+  buildPlainTextMeasureContent,
+  splitPlainTextParagraphs,
+  windowStartsAtParagraphStart,
+} from '@/services/pagination/plainTextParagraphs';
+import {
   paginatePlainText,
   splitTextIntoPages,
 } from '@/services/pagination/textPagination';
@@ -73,7 +78,7 @@ import {
 } from '@/services/tts/ttsNotification';
 import { useAppStore } from '@/stores/useAppStore';
 import { useLibraryStore } from '@/stores/useLibraryStore';
-import type { Bookmark, Annotation, AnnotationStyle, TtsEngineOption, UserSettings, VocabEntry } from '@/types';
+import type { Book, Bookmark, Annotation, AnnotationStyle, TtsEngineOption, UserSettings, VocabEntry } from '@/types';
 import { computeAnnotationAnchor, resolveAnnotationOffsets } from '@/utils/annotationAnchor';
 import { getAnnotationPresentation } from '@/utils/annotationHighlight';
 import { copyTextToClipboard } from '@/utils/clipboard';
@@ -106,6 +111,10 @@ const TEXT_READER_DESKTOP_MEDIA_QUERY = '(min-width: 768px)';
 const TEXT_READER_COLUMNS_LG_MEDIA_QUERY = '(min-width: 1024px)';
 const TEXT_READER_COLUMNS_MEDIA_QUERY = '(orientation: landscape)';
 const TEXT_PAGE_RESET_INDEX = 0;
+/** 分页结构版本号（进缓存键）：纯文本测量/渲染 DOM 结构换代时 +1，旧缓存页整体失效 */
+const PAGINATION_STRUCTURE_VERSION = 2;
+/** 底栏播报单钮的模式记忆（'tts' | 'autoscroll'），缺省听书 */
+const BROADCAST_MODE_KEY = 'kuro-reader-broadcast-mode';
 const TEXT_COLUMNS_PAGE_STEP = 2;
 const UNDO_TOAST_AUTO_HIDE_MS = 5000;
 const HINT_TOAST_AUTO_HIDE_MS = 2500;
@@ -235,8 +244,16 @@ export const TextReaderPage: React.FC = () => {
   const [isBottomBarVisible, setIsBottomBarVisible] = useState(false);
   const [isChapterDrawerOpen, setIsChapterDrawerOpen] = useState(false);
   const [isEpub, setIsEpub] = useState(false);
-  // 原版式（foliate-js 保真渲染）：EPUB/MOBI 书原件 blob + foliate 视图锚点/翻页通道
+  /** FB2/fbz 书（isEpub 同为 true，走同一条保真管线）：滚动模式格式标签显示 FB2 而非 EPUB */
+  const [isFb2Book, setIsFb2Book] = useState(false);
+  /** DOCX 书（不接原版式，isEpub 恒 false）：滚动模式格式标签显示 DOCX */
+  const [isDocxBook, setIsDocxBook] = useState(false);
+  // 原版式（foliate-js 保真渲染）：EPUB/MOBI/FB2 书原件 blob + foliate 视图锚点/翻页通道
   const [originalBlob, setOriginalBlob] = useState<Blob | null>(null);
+  /** 原版式装载/打开失败标记（原件丢失或 foliate open/init 失败）：错误占位替代纯白屏 */
+  const [originalLoadError, setOriginalLoadError] = useState(false);
+  /** 原版式重试序号：bump 触发原件重拉 */
+  const [originalReloadSeq, setOriginalReloadSeq] = useState(0);
   /** 原版式打开时的起始位置（恢复 effect 一次解析；之后不随 relocate 更新） */
   const [originalInitialFraction, setOriginalInitialFraction] = useState<number | null>(null);
   const originalApiRef = useRef<OriginalTextApi | null>(null);
@@ -486,6 +503,8 @@ export const TextReaderPage: React.FC = () => {
   const isColumnsReadingMode = textReadingMode === 'columns';
   /** 原版式渲染激活：EPUB/MOBI（isEpub 对两者皆 true）+ 版式开关 */
   const isOriginalLayout = isEpub && textLayoutMode === 'original';
+  /** 播报模式记忆（实时读：启动写库后本值随渲染刷新，静止态单击续跑最新选择） */
+  const lastBroadcastMode = localStorage.getItem(BROADCAST_MODE_KEY) === 'autoscroll' ? 'autoscroll' as const : 'tts' as const;
   /** 原版式模式的镜像 ref：卸载保存等 cleanup 里读到的是闭包旧值 */
   const isOriginalLayoutRef = useRef(false);
   isOriginalLayoutRef.current = isOriginalLayout;
@@ -548,7 +567,9 @@ export const TextReaderPage: React.FC = () => {
   }, [textFontFamily]);
 
   /** 版式签名（分页缓存键）：所有影响分页结果的输入都在 key 里（pageHeight 已含自校准收缩）。
-   *  主管线与跨章预热共用，保证预热产物能被主管线命中 */
+   *  主管线与跨章预热共用，保证预热产物能被主管线命中。
+   *  PAGINATION_STRUCTURE_VERSION：纯文本测量/渲染结构换代号——逐段块缩进改动后
+   *  旧结构的缓存页高失配，需整体失效重切 */
   const buildPaginationCacheKey = useCallback(
     (chapterId: string, contentLength: number, contentWidth: number, pageHeight: number) => [
       bookId,
@@ -563,6 +584,7 @@ export const TextReaderPage: React.FC = () => {
       isColumnsLayoutActive,
       contentWidth,
       pageHeight,
+      PAGINATION_STRUCTURE_VERSION,
     ].join('|'),
     [bookId, fontSize, lineHeight, resolvedFontFamily, textAlign, firstLineIndent, hasMultipleChapters, isColumnsLayoutActive]
   );
@@ -610,7 +632,7 @@ export const TextReaderPage: React.FC = () => {
           el.style.textAlign = textAlign === 'justify' ? 'justify' : 'left';
           document.body.appendChild(el);
           try {
-            const measurePageHeight = (pageText: string, includeChapterTitle: boolean): number => {
+            const measurePageHeight = (pageText: string, includeChapterTitle: boolean, pageStartOffset: number): number => {
               const wrapper = document.createElement('div');
               if (includeChapterTitle && hasMultipleChapters) {
                 const titleEl = document.createElement('h2');
@@ -621,13 +643,10 @@ export const TextReaderPage: React.FC = () => {
                 titleEl.style.opacity = TEXT_PAGE_TITLE_OPACITY;
                 wrapper.appendChild(titleEl);
               }
-              const contentEl = document.createElement('div');
-              contentEl.textContent = pageText;
-              contentEl.style.whiteSpace = 'pre-wrap';
-              contentEl.style.wordBreak = 'break-word';
-              // 纯文本页恒带段首缩进（与主管线无块上下文的分支一致）
-              contentEl.style.textIndent = firstLineIndent ? '2em' : '0';
-              wrapper.appendChild(contentEl);
+              // 逐段块结构与渲染侧同构（每段独立缩进，跨页续段不带）——分页不溢出的承重不变量
+              wrapper.appendChild(
+                buildPlainTextMeasureContent(pageText, windowStartsAtParagraphStart(chapter.content, pageStartOffset), firstLineIndent)
+              );
               el.replaceChildren(wrapper);
               return el.scrollHeight;
             };
@@ -638,7 +657,7 @@ export const TextReaderPage: React.FC = () => {
             );
             const pages = splitTextIntoPages(
               chapter.content,
-              (pageText, includeChapterTitle) => measurePageHeight(pageText, includeChapterTitle) <= pageHeight,
+              (pageText, includeChapterTitle, pageStartOffset) => measurePageHeight(pageText, includeChapterTitle, pageStartOffset) <= pageHeight,
               { maxPageLength: linesPerPage * charsPerLineUpper }
             );
             if (pages.length === 0) return;
@@ -691,6 +710,9 @@ export const TextReaderPage: React.FC = () => {
 
   // 净化确认门：pending 命中（detect 模式）→ 弹「立即净化 / 暂不 / 本书不再提示」
   const [sanitizePrompt, setSanitizePrompt] = useState<{ hitCount: number; samples: string[] } | null>(null);
+  /** 书文件缺失标记（书架元数据在、bookFiles 原件没了——清数据/换机恢复后重导前的形态）：
+   *  内容加载只能回空 chapters，"暂无内容/全书 0%" 对有藏书记录的书是误导 */
+  const [contentFileMissing, setContentFileMissing] = useState(false);
 
   // 加载文本内容
   useEffect(() => {
@@ -700,13 +722,29 @@ export const TextReaderPage: React.FC = () => {
       useLibraryStore.getState().loadBooks();
     }
     let cancelled = false;
+    setContentFileMissing(false);
     setIsLoading(true);
-    loadTextContentDetailed(bookId).then(({ chapters: loadedChapters, isEpub: epub, isMarkdown: markdown, sanitize: sanitizeStatus }) => {
+    loadTextContentDetailed(bookId).then(({ chapters: loadedChapters, isEpub: epub, isFb2: fb2, isDocx: docx, isMarkdown: markdown, sanitize: sanitizeStatus }) => {
       if (cancelled) return;
       setChapters(loadedChapters);
       setIsEpub(epub);
+      setIsFb2Book(fb2 ?? false);
+      setIsDocxBook(docx ?? false);
       setIsMarkdown(markdown);
       setIsLoading(false);
+      // 书架记载有章却解析不出任何章：文件本体丢失（非空书），给「重新导入」出路。
+      // 直链进入时内存 books 可能尚未 loadBooks 完，等书目就位后再判
+      const judgeFileMissing = (books: Book[]) => {
+        const shelfBook = books.find((b) => b.id === bookId);
+        if (shelfBook && shelfBook.totalChapters > 0) setContentFileMissing(true);
+      };
+      if (loadedChapters.length === 0) {
+        const shelfBooks = useLibraryStore.getState().books;
+        if (shelfBooks.length > 0) judgeFileMissing(shelfBooks);
+        else void useLibraryStore.getState().loadBooks().then(() => {
+          if (!cancelled) judgeFileMissing(useLibraryStore.getState().books);
+        });
+      }
       // A 类广告规则按书确认门：detect 模式命中待决 → 弹「立即净化」确认（B 类排版已直接生效）
       if (sanitizeStatus.pendingAdHitCount > 0) {
         setSanitizePrompt({ hitCount: sanitizeStatus.pendingAdHitCount, samples: sanitizeStatus.adSamples });
@@ -727,18 +765,36 @@ export const TextReaderPage: React.FC = () => {
   }, [bookId]);
 
   // 原版式：EPUB/MOBI 原件按需加载——只在原版式模式取（bookFiles 仓 blob 可能上百 MB，
-  // 重排版模式下预取是纯浪费的 IO 与内存驻留）；切回重排版即释放引用
+  // 重排版模式下预取是纯浪费的 IO 与内存驻留）；切回重排版即释放引用。
+  // 读取失败或原件缺失（清数据/换机恢复后重导前）落错误态，交错误占位渲染
   useEffect(() => {
     if (!bookId || !isEpub || textLayoutMode !== 'original') {
       setOriginalBlob(null);
+      setOriginalLoadError(false);
       return;
     }
     let cancelled = false;
+    setOriginalLoadError(false);
     bookFileRepo.get(bookId).then((blob) => {
-      if (!cancelled) setOriginalBlob(blob ?? null);
+      if (cancelled) return;
+      if (blob) setOriginalBlob(blob);
+      else setOriginalLoadError(true);
+    }).catch(() => {
+      if (!cancelled) setOriginalLoadError(true);
     });
     return () => { cancelled = true; };
-  }, [bookId, isEpub, textLayoutMode]);
+  }, [bookId, isEpub, textLayoutMode, originalReloadSeq]);
+
+  /** 原版式打开失败后的重试：清错误态并重拉原件（foliate 视图随 blob 变化重挂） */
+  const handleOriginalRetry = useCallback(() => {
+    setOriginalBlob(null);
+    setOriginalLoadError(false);
+    setOriginalReloadSeq((seq) => seq + 1);
+  }, []);
+
+  const handleSwitchToReflow = useCallback(() => {
+    useAppStore.getState().updateSettings({ textLayoutMode: 'reflow' });
+  }, []);
 
   // 原版式进度落库：fraction 全书比例锚写进 locator 的 foliate 键（与重排版锚并存，
   // 切回重排版时章/页锚不丢）；percentage 同步为全书比例
@@ -1186,6 +1242,37 @@ export const TextReaderPage: React.FC = () => {
       void requestTtsPlaybackNotificationPermission(showToast);
     }
   }, [ttsActive, speech, showToast]);
+
+  /** 底栏播报单钮（智能记忆）：静止态单击/长按弹层选择的统一启动入口 */
+  const handleStartBroadcast = useCallback((mode: 'tts' | 'autoscroll') => {
+    if (mode === 'autoscroll') {
+      if (isOriginalLayoutRef.current) {
+        showToast(t('原版式阅读暂不支持自动滚动'));
+        return;
+      }
+      localStorage.setItem(BROADCAST_MODE_KEY, 'autoscroll');
+      toggleAutoScroll();
+      return;
+    }
+    if (isOriginalLayoutRef.current) {
+      showToast(t('原版式阅读暂不支持听书，可切回重排版使用'));
+      return;
+    }
+    localStorage.setItem(BROADCAST_MODE_KEY, 'tts');
+    handleToggleTTS();
+  }, [showToast, toggleAutoScroll, handleToggleTTS]);
+
+  /** 听书暂停/恢复（底栏单钮与悬浮条共用同一状态机） */
+  const handleTtsPauseResume = useCallback(() => {
+    if (speech.paused) {
+      speech.resume();
+    } else if (!speech.speaking) {
+      // 起播等待窗口：会话未 start，记下意图（悬浮条的合成中转圈同时解释了空窗）
+      speechWaitPauseRef.current = true;
+    } else {
+      speech.pause();
+    }
+  }, [speech]);
 
   // 通知栏常驻播报提示（对齐主流阅读软件：应用内外均可见「书名/正在朗读·章节」，
   // 暂停与换章原地更新；Web 平台模块内直接空操作）
@@ -1680,8 +1767,10 @@ export const TextReaderPage: React.FC = () => {
 
     /** 块内拆页的测量上下文（定义与策略见 markdownBlockPagination）：
      *  拆分发生在段内时，渲染宽度受块样式（左内边距/缩进）影响，
-     *  裸文本测量会比真实渲染更宽更矮 → 页被塞得过满、底部正文被 overflow-hidden 裁掉 */
-    const measurePageHeight = (pageText: string, includeChapterTitle: boolean, block?: SplitMeasureContext): number => {
+     *  裸文本测量会比真实渲染更宽更矮 → 页被塞得过满、底部正文被 overflow-hidden 裁掉。
+     *  纯文本路径（block 缺省）走逐段块结构：与渲染侧 renderPlainTextParagraphs 同构，
+     *  pageStartOffset 判定页首是否段首（跨页续段不带缩进） */
+    const measurePageHeight = (pageText: string, includeChapterTitle: boolean, block?: SplitMeasureContext, pageStartOffset?: number): number => {
       const wrapper = document.createElement('div');
 
       if (includeChapterTitle && hasMultipleChapters && currentChapter) {
@@ -1694,28 +1783,42 @@ export const TextReaderPage: React.FC = () => {
         wrapper.appendChild(titleEl);
       }
 
-      const contentEl = document.createElement('div');
-      contentEl.textContent = pageText;
-      contentEl.style.whiteSpace = 'pre-wrap';
-      contentEl.style.wordBreak = 'break-word';
-      // 块样式与渲染侧 getBlockClassName/inline style 逐项对齐：
-      // blockquote = border-l-4 + pl-4；list-item = 1rem + depth*1.25rem 的标记槽
-      if (block?.kind === 'blockquote') {
-        contentEl.style.paddingLeft = `${BLOCKQUOTE_TEXT_INSET_PX}px`;
-      } else if (block?.kind === 'list-item') {
-        contentEl.style.paddingLeft = `${LIST_MARKER_GUTTER_BASE_PX + (block.listDepth ?? 0) * LIST_MARKER_GUTTER_STEP_PX}px`;
+      if (block) {
+        const contentEl = document.createElement('div');
+        contentEl.textContent = pageText;
+        contentEl.style.whiteSpace = 'pre-wrap';
+        contentEl.style.wordBreak = 'break-word';
+        // 块样式与渲染侧 getBlockClassName/inline style 逐项对齐：
+        // blockquote = border-l-4 + pl-4；list-item = 1rem + depth*1.25rem 的标记槽
+        if (block.kind === 'blockquote') {
+          contentEl.style.paddingLeft = `${BLOCKQUOTE_TEXT_INSET_PX}px`;
+        } else if (block.kind === 'list-item') {
+          contentEl.style.paddingLeft = `${LIST_MARKER_GUTTER_BASE_PX + (block.listDepth ?? 0) * LIST_MARKER_GUTTER_STEP_PX}px`;
+        }
+        // 段首缩进与渲染侧对齐：仅 paragraph 块首有 2em 缩进（引用/列表不带）
+        const indentApplies = block.kind === 'paragraph' && block.atBlockStart;
+        contentEl.style.textIndent = firstLineIndent && indentApplies ? '2em' : '0';
+        wrapper.appendChild(contentEl);
+      } else {
+        // 纯文本页：逐段块测量（每段独立缩进），结构与渲染侧逐项同构
+        wrapper.appendChild(
+          buildPlainTextMeasureContent(
+            pageText,
+            pageStartOffset !== undefined && currentChapter
+              ? windowStartsAtParagraphStart(currentChapter.content, pageStartOffset)
+              : true,
+            firstLineIndent
+          )
+        );
       }
-      // 段首缩进与渲染侧对齐：仅纯文本页与 paragraph 块首有 2em 缩进（引用/列表不带）
-      const indentApplies = block ? block.kind === 'paragraph' && block.atBlockStart : true;
-      contentEl.style.textIndent = firstLineIndent && indentApplies ? '2em' : '0';
-      wrapper.appendChild(contentEl);
 
       measureEl.replaceChildren(wrapper);
       return measureEl.scrollHeight;
     };
 
-    const fitsPage = (pageText: string, includeChapterTitle: boolean, block?: SplitMeasureContext): boolean =>
-      measurePageHeight(pageText, includeChapterTitle, block) <= pageHeight;
+    // splitTextIntoPages 回调（纯文本路径）：block 恒缺省，页绝对起点透传给逐段测量
+    const fitsPage = (pageText: string, includeChapterTitle: boolean, pageStartOffset?: number): boolean =>
+      measurePageHeight(pageText, includeChapterTitle, undefined, pageStartOffset) <= pageHeight;
 
     const markdownDocument = currentChapter.markdownDocument;
     const markdownMeasureEl = markdownMeasureRef.current;
@@ -2814,38 +2917,68 @@ export const TextReaderPage: React.FC = () => {
     return parts;
   };
 
-  // 渲染带批注高亮与听书跟读高亮的文本（滚动模式：章节全文坐标系，sourceBase = 0）
-  const renderContentWithAnnotations = (content: string, chapterIdx: number) => {
-    const chapterAnns = currentChapterAnnotations.filter(
-      (a) => a.chapterIndex === chapterIdx && a.startOffset >= 0 && a.endOffset > a.startOffset
-    ).sort((a, b) => a.startOffset - b.startOffset);
-    // 无批注时也走分段渲染：锚点必须常驻，否则"先选后批"的第一步就没有坐标系可用
-    return renderTextWithRanges(content, chapterAnns, speechRange, TEXT_PAGE_RESET_INDEX);
-  };
-
-  // 分页模式下渲染批注高亮：将章节级偏移映射为页内偏移
-  const renderContentWithAnnotationsForPage = (pageContent: string, chapterIdx: number, pageStartOffset: number) => {
-    const pageEnd = pageStartOffset + pageContent.length;
-    const pageAnns = currentChapterAnnotations.filter(
-      (a) => a.chapterIndex === chapterIdx && a.startOffset >= 0 && a.endOffset > a.startOffset
-        && a.startOffset < pageEnd && a.endOffset > pageStartOffset
+  /** 章内窗口 [windowStart, windowEnd) 的批注/听书渲染：窗口可以是整页，也可以是页内
+   *  单个段落块（逐段缩进渲染）。窗口内容长度与窗口跨度可差一个被剥除的段尾 \r，
+   *  越界锚点由 renderTextWithRanges 的钳制兜底 */
+  const renderRangesInWindow = (
+    windowContent: string,
+    chapterAnns: Annotation[],
+    speech: { start: number; end: number } | null,
+    windowStart: number,
+    windowEnd: number
+  ) => {
+    const windowAnns = chapterAnns.filter(
+      (a) => a.startOffset >= 0 && a.endOffset > a.startOffset
+        && a.startOffset < windowEnd && a.endOffset > windowStart
     ).map((a) => ({
       ...a,
-      startOffset: Math.max(0, a.startOffset - pageStartOffset),
-      endOffset: Math.min(pageContent.length, a.endOffset - pageStartOffset),
+      startOffset: Math.max(0, a.startOffset - windowStart),
+      endOffset: Math.min(windowContent.length, a.endOffset - windowStart),
     })).sort((a, b) => a.startOffset - b.startOffset);
-    // 听书范围裁剪到本页窗口后转为页内坐标；完全不在页内则为 null
-    const pageSpeech = speechRange
+    // 听书范围裁剪到本窗口后转为窗口内坐标；完全不在窗口内则为 null
+    const windowSpeech = speech
       ? (() => {
-          const clippedStart = Math.max(speechRange.start, pageStartOffset);
-          const clippedEnd = Math.min(speechRange.end, pageEnd);
+          const clippedStart = Math.max(speech.start, windowStart);
+          const clippedEnd = Math.min(speech.end, windowEnd);
           return clippedEnd > clippedStart
-            ? { start: clippedStart - pageStartOffset, end: clippedEnd - pageStartOffset }
+            ? { start: clippedStart - windowStart, end: clippedEnd - windowStart }
             : null;
         })()
       : null;
-    // 页内偏移一律叠加 pageStartOffset 落成"章内偏移"，锚点因此与滚动模式同坐标系
-    return renderTextWithRanges(pageContent, pageAnns, pageSpeech, pageStartOffset);
+    // 窗口内偏移一律叠加 windowStart 落成"章内偏移"，锚点因此与滚动模式同坐标系
+    return renderTextWithRanges(windowContent, windowAnns, windowSpeech, windowStart);
+  };
+
+  /** 纯文本逐段块渲染：每段独立 div + 段首 2em 缩进（容器级 text-indent 只作用第一
+   *  格式化行，是「全页仅首段缩进」缺陷的根因）。与测量侧 buildPlainTextMeasureContent
+   *  逐项同构——分页不溢出的承重不变量。windowStart 为窗口在章内容中的绝对起点，
+   *  chapterAnns/speech 为章级坐标系（与原整章/整页渲染同源） */
+  const renderPlainTextParagraphs = (
+    windowText: string,
+    windowStart: number,
+    chapterContent: string,
+    chapterAnns: Annotation[],
+    speech: { start: number; end: number } | null
+  ) => {
+    const pieces = splitPlainTextParagraphs(windowText, windowStartsAtParagraphStart(chapterContent, windowStart));
+    return pieces.map((piece) => (
+      <div
+        key={piece.relativeStart}
+        style={{
+          whiteSpace: 'pre-wrap',
+          wordBreak: 'break-word',
+          textIndent: firstLineIndent && piece.isParagraphStart ? '2em' : '0',
+        }}
+      >
+        {renderRangesInWindow(
+          piece.text,
+          chapterAnns,
+          speech,
+          windowStart + piece.relativeStart,
+          windowStart + piece.relativeEnd
+        )}
+      </div>
+    ));
   };
 
   // 计算指定页在完整章节中的起始偏移（通过累积页长度计算，避免 indexOf 在重复内容时定位错误）
@@ -2873,9 +3006,8 @@ export const TextReaderPage: React.FC = () => {
         )}
         <div
           data-reader-content
-          style={markdownDocument ? undefined : {
-            textIndent: firstLineIndent ? '2em' : '0',
-          }}
+          // 纯文本缩进下沉到逐段块（renderPlainTextParagraphs）：容器级 text-indent 只
+          // 作用第一格式化行，是「整页仅首段缩进」缺陷的根因，不再使用
           className={markdownDocument ? 'break-words' : 'whitespace-pre-wrap break-words'}
         >
           {markdownDocument ? (
@@ -2888,6 +3020,7 @@ export const TextReaderPage: React.FC = () => {
               firstLineIndent={firstLineIndent}
               paginated={pageIndex != null}
               highlightRange={speechRange}
+              imageFilter={paperConfigForBg.imageFilter}
               onAnnotationClick={setHighlightedAnnotation}
               onInternalLink={pageIndex != null ? (href) => {
                 let targetId = href.slice(1)
@@ -2913,9 +3046,15 @@ export const TextReaderPage: React.FC = () => {
                 }
               } : undefined}
             />
-          ) : pageContent != null && pageIndex != null
-            ? renderContentWithAnnotationsForPage(content, currentChapterIndex, pageStartOffset)
-            : renderContentWithAnnotations(content, currentChapterIndex)}
+          ) : currentChapter
+            ? renderPlainTextParagraphs(
+                content,
+                pageContent != null && pageIndex != null ? pageStartOffset : TEXT_PAGE_RESET_INDEX,
+                currentChapter.content,
+                currentChapterAnnotations,
+                speechRange
+              )
+            : null}
         </div>
       </div>
     );
@@ -2945,9 +3084,7 @@ export const TextReaderPage: React.FC = () => {
         )}
         <div
           data-reader-content
-          style={chapter.markdownDocument ? undefined : {
-            textIndent: firstLineIndent ? '2em' : '0',
-          }}
+          // 纯文本缩进下沉到逐段块（与分页分支同构）
           className={chapter.markdownDocument ? 'break-words' : 'whitespace-pre-wrap break-words'}
         >
           {chapter.markdownDocument ? (
@@ -2960,10 +3097,11 @@ export const TextReaderPage: React.FC = () => {
               firstLineIndent={firstLineIndent}
               paginated={false}
               highlightRange={chapterSpeechRange}
+              imageFilter={paperConfigForBg.imageFilter}
               onAnnotationClick={setHighlightedAnnotation}
             />
           ) : (
-            renderTextWithRanges(content, chapterAnns, chapterSpeechRange, TEXT_PAGE_RESET_INDEX)
+            renderPlainTextParagraphs(content, TEXT_PAGE_RESET_INDEX, content, chapterAnns, chapterSpeechRange)
           )}
         </div>
       </div>
@@ -3040,7 +3178,7 @@ export const TextReaderPage: React.FC = () => {
   };
 
   const pageIndicatorText = (() => {
-    if (textPages.length === 0) return isEpub ? 'EPUB' : isMarkdown ? 'MD' : 'TXT';
+    if (textPages.length === 0) return isEpub ? (isFb2Book ? 'FB2' : 'EPUB') : isDocxBook ? 'DOCX' : isMarkdown ? 'MD' : 'TXT';
     if (!isColumnsLayoutActive) return `${currentPageIndex + 1}/${textPages.length}`;
 
     const firstVisiblePage = currentPageIndex + 1;
@@ -3057,6 +3195,22 @@ export const TextReaderPage: React.FC = () => {
   );
   const isReaderNavigationVisible = uiVisible || isChapterEndPromptVisible;
 
+  // 书文件缺失早退：书在书架但解析不出任何章（换机恢复/清数据后重导前）。
+  // 不进正文渲染树——「暂无内容/全书 0%」对有藏书记录的书是误导；进度与批注仍在库里，
+  // 重导同文件会因内容指纹命中自动配对回来
+  if (contentFileMissing) {
+    return (
+      <div className="bg-background text-on-background min-h-[100dvh] flex items-center justify-center">
+        <div className="flex flex-col items-center gap-4 px-6 text-center">
+          <span className="material-symbols-outlined text-on-surface-variant text-6xl">auto_stories</span>
+          <p className="font-body text-body-md text-on-surface-variant">{t('书文件缺失，无法打开正文')}</p>
+          <p className="font-label text-label-sm text-on-surface-faint">{t('阅读进度与批注仍在；重新导入原文件后会自动接回')}</p>
+          <button className="btn-secondary px-6 py-2" onClick={() => window.history.back()}>{t('返回')}</button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className="font-body min-h-[100dvh] relative overflow-hidden"
@@ -3065,7 +3219,9 @@ export const TextReaderPage: React.FC = () => {
         backgroundColor: effectiveBg,
         color: effectiveColor,
         isolation: 'isolate',
-      }}
+        // 纸背（翻书动画转过 90° 露出的页背面）等派生样式经 CSS 变量跟随当前纸型
+        '--paper-bg': effectiveBg,
+      } as React.CSSProperties}
     >
       {/* 纸张纹理层：位于主题色之上、正文之下（负 z），multiply 混入纸色 */}
       {paperTextureLayer && (
@@ -3101,18 +3257,44 @@ export const TextReaderPage: React.FC = () => {
         </div>
       )}
 
+      {/* 原版式原件加载中：此前该窗口三分支全不渲染（纯白屏），补转圈占位 */}
+      {isOriginalLayout && !originalBlob && !originalLoadError && (
+        <main className="w-full h-[100dvh] flex items-center justify-center" style={{ ...(displayFilter ? { filter: displayFilter } : {}) }}>
+          <div className="flex flex-col items-center gap-4">
+            <span className="material-symbols-outlined text-primary text-4xl animate-spin">progress_activity</span>
+            <p className="font-body text-body-md text-on-surface-variant">{t('加载中...')}</p>
+          </div>
+        </main>
+      )}
+
+      {/* 原版式打开失败占位：损坏/丢失给原因与出路（重试 / 切回重排版），不再白屏 */}
+      {isOriginalLayout && originalLoadError && (
+        <main className="w-full h-[100dvh] flex items-center justify-center" style={{ ...(displayFilter ? { filter: displayFilter } : {}) }}>
+          <div className="flex flex-col items-center gap-4 px-6 text-center">
+            <span className="material-symbols-outlined text-on-surface-variant text-6xl">auto_stories</span>
+            <p className="font-body text-body-md text-on-surface-variant">{t('原版式打开失败，文件可能已损坏或丢失')}</p>
+            <div className="flex gap-3">
+              <button className="btn-secondary px-6 py-2" onClick={handleOriginalRetry}>{t('重试')}</button>
+              <button className="btn-secondary px-6 py-2" onClick={handleSwitchToReflow}>{t('切回重排版')}</button>
+            </div>
+          </div>
+        </main>
+      )}
+
       {/* 原版式渲染（EPUB/MOBI 保真）：foliate-js CSS 多栏分页，作者 CSS/绕排/SVG/表格全保留。
-          原件加载中沿用 loading 兜底；划线批注/听书/书内检索在此模式不生效（M1 边界） */}
-      {isOriginalLayout && originalBlob && (
+          原件加载中/失败走上方占位；划线批注/听书/书内检索在此模式不生效（M1 边界） */}
+      {isOriginalLayout && originalBlob && !originalLoadError && (
         <main className="w-full h-[100dvh]" style={{ ...(displayFilter ? { filter: displayFilter } : {}) }}>
           <OriginalTextView
             blob={originalBlob}
             initialFraction={originalInitialFraction}
             background={effectiveBg}
             color={effectiveColor}
+            imageFilter={paperConfigForBg.imageFilter}
             onRelocate={handleOriginalRelocate}
             onToggleUi={toggleUi}
             apiRef={originalApiRef}
+            onOpenError={() => setOriginalLoadError(true)}
           />
         </main>
       )}
@@ -3360,16 +3542,7 @@ export const TextReaderPage: React.FC = () => {
                 : null
           }
           onCycleRate={speech.cycleRate}
-          onPauseResume={() => {
-            if (speech.paused) {
-              speech.resume();
-            } else if (!speech.speaking) {
-              // 起播等待窗口：会话未 start，记下意图（badge 的合成中转圈同时解释了空窗）
-              speechWaitPauseRef.current = true;
-            } else {
-              speech.pause();
-            }
-          }}
+          onPauseResume={handleTtsPauseResume}
           onStop={handleToggleTTS}
         />
       )}
@@ -3423,22 +3596,13 @@ export const TextReaderPage: React.FC = () => {
             onPrevChapter={goToPrevChapter}
             onNextChapter={goToNextChapter}
             isAutoScrolling={isAutoScrolling}
-            onToggleAutoScroll={() => {
-              if (isOriginalLayout) {
-                showToast(t('原版式阅读暂不支持自动滚动'));
-                return;
-              }
-              toggleAutoScroll();
-            }}
+            onStopAutoScroll={toggleAutoScroll}
             ttsSupported={speech.supported}
             ttsActive={ttsActive}
-            onToggleTTS={() => {
-              if (isOriginalLayout) {
-                showToast(t('原版式阅读暂不支持听书，可切回重排版使用'));
-                return;
-              }
-              handleToggleTTS();
-            }}
+            ttsPaused={speech.paused}
+            lastBroadcastMode={lastBroadcastMode}
+            onStartBroadcast={handleStartBroadcast}
+            onTtsPauseResume={handleTtsPauseResume}
             scrollPercent={scrollPercent}
             dragPercent={dragPercent}
             isDragging={isProgressDragging}
@@ -3450,7 +3614,7 @@ export const TextReaderPage: React.FC = () => {
             onSliderCommit={handleProgressSliderCommit}
             rightLabel={
               textReadingMode === 'scroll'
-                ? (isEpub ? 'EPUB' : isMarkdown ? 'MD' : 'TXT')
+                ? (isEpub ? (isFb2Book ? 'FB2' : 'EPUB') : isDocxBook ? 'DOCX' : isMarkdown ? 'MD' : 'TXT')
                 : pageIndicatorText
             }
           />

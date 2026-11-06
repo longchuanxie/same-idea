@@ -80,7 +80,6 @@ export const VocabularyPage: React.FC = () => {
     const markdown = buildVocabMarkdown(entries, (bookId) => bookById.get(bookId)?.title ?? COPY.globalSearch.orphanBook)
     const stamp = new Date().toISOString().slice(0, 10).replaceAll('-', '')
     downloadTextFile(t('生词本-{{stamp}}.md', { stamp: stamp }), markdown)
-    toast(COPY.vocab.exportedToast)
   }
 
   return (

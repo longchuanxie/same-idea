@@ -3,6 +3,7 @@ import React, { useEffect } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 
+import ErrorBoundary from '@/components/atoms/ErrorBoundary';
 import { ToastHost } from '@/components/atoms/Toast';
 import { AuthGuard } from '@/components/layouts/AuthGuard';
 import { MainLayout } from '@/components/layouts/MainLayout';
@@ -163,8 +164,9 @@ const App: React.FC = () => {
         </Route>
         <Route path={ROUTES.BOOK_DETAIL} element={<BookDetailPage />} />
         <Route path={ROUTES.KNOWLEDGE} element={<KnowledgePage />} />
-        <Route path={ROUTES.READER} element={<ReaderPage />} />
-        <Route path={ROUTES.TEXT_READER} element={<TextReaderPage />} />
+        {/* 阅读路由挂渲染异常兜底：重自定义渲染区崩溃时给错误占位而非白屏 */}
+        <Route path={ROUTES.READER} element={<ErrorBoundary><ReaderPage /></ErrorBoundary>} />
+        <Route path={ROUTES.TEXT_READER} element={<ErrorBoundary><TextReaderPage /></ErrorBoundary>} />
         <Route path={ROUTES.CUSTOM_CLOUD} element={<CustomCloudPage />} />
         <Route path="*" element={<Navigate to={ROUTES.HOME} replace />} />
       </Routes>

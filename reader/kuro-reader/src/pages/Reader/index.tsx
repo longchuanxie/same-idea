@@ -189,6 +189,8 @@ export const ReaderPage: React.FC = () => {
     closeFullscreen,
     setBottomBarVisible,
     loadPage,
+    isPageFailed,
+    retryPage,
   } = useReaderStore();
 
   const {
@@ -1127,10 +1129,18 @@ export const ReaderPage: React.FC = () => {
         <div className="flex flex-col items-center gap-4">
           <span className="material-symbols-outlined text-on-surface-variant text-6xl">image_not_supported</span>
           <p className="font-body text-body-md text-on-surface-variant">{t('无法加载页面')}</p>
-          <button
-            className="btn-secondary px-6 py-2"
-            onClick={handleClose}
-          >{t('返回')}</button>
+          <div className="flex gap-3">
+            {bookId && (
+              <button
+                className="btn-secondary px-6 py-2"
+                onClick={() => { void openBook(bookId); }}
+              >{t('重试')}</button>
+            )}
+            <button
+              className="btn-secondary px-6 py-2"
+              onClick={handleClose}
+            >{t('返回')}</button>
+          </div>
         </div>
       </div>
     );
@@ -1225,6 +1235,12 @@ export const ReaderPage: React.FC = () => {
                       />
                       {renderPdfPageOverlay(idx)}
                     </div>
+                  ) : isPageFailed(idx) ? (
+                    <div className="w-full aspect-[2/3] flex flex-col items-center justify-center gap-3 bg-surface-container">
+                      <span className="material-symbols-outlined text-on-surface-variant text-3xl">image_not_supported</span>
+                      <p className="font-label text-label-sm text-on-surface-variant">{t('本页加载失败')}</p>
+                      <button className="btn-secondary px-4 py-1.5 btn-sm" onClick={() => retryPage(idx)}>{t('重试')}</button>
+                    </div>
                   ) : (
                     <div className="w-full aspect-[2/3] flex items-center justify-center bg-surface-container">
                       <span className="material-symbols-outlined text-on-surface-variant text-3xl animate-spin">progress_activity</span>
@@ -1313,6 +1329,8 @@ export const ReaderPage: React.FC = () => {
             onSurfaceTouchEnd={handleImageTouchEnd}
             onImageClick={handleImageClick}
             renderPageOverlay={renderPdfPageOverlay}
+            isPageFailed={isPageFailed}
+            onRetryPage={retryPage}
           />
         )}
       </main>

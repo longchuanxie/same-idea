@@ -799,17 +799,20 @@
   -webkit-backface-visibility: hidden;
 }
 
-/* 翻起页的纸背：转过 90° 后露出（拟真书的纸页背面） */
+/* 翻起页的纸背：转过 90° 后露出（拟真书的纸页背面）。
+   纸色跟随当前纸型（--paper-bg 由阅读器根注入），深色纸下不再闪米白；
+   纸背明暗层次用叠加的黑色低透明渐变表达（不用 color-mix，兼容旧 WebView） */
 .book-flip-page-backface::after {
   content: '';
   position: absolute;
   inset: 0;
   background: linear-gradient(
-    to left,
-    #efe9dd 0%,
-    #f7f2e8 35%,
-    #e8e1d2 100%
-  );
+      to left,
+      rgb(0 0 0 / 14%) 0%,
+      rgb(0 0 0 / 4%) 35%,
+      rgb(0 0 0 / 18%) 100%
+    ),
+    var(--paper-bg, #efe9dd);
   transform: rotateY(180deg);
   backface-visibility: hidden;
 }

@@ -61,14 +61,16 @@ describe('buildOpdsFileName', () => {
     expect(buildOpdsFileName('书名', '/a/b?token=1', 'application/epub+zip')).toBe('书名.epub')
     expect(buildOpdsFileName('书名', '/a/b', 'application/pdf')).toBe('书名.pdf')
     expect(buildOpdsFileName('书名', '/a/b', 'application/zip')).toBe('书名.cbz')
+    expect(buildOpdsFileName('书名', '/a/b', 'application/x-mobipocket-ebook')).toBe('书名.mobi')
   })
 
   it('falls back to href extension', () => {
     expect(buildOpdsFileName('书名', '/a/书名.epub')).toBe('书名.epub')
+    expect(buildOpdsFileName('书名', '/a/书名.mobi')).toBe('书名.mobi')
   })
 
   it('returns null for unsupported types', () => {
-    expect(buildOpdsFileName('书名', '/a/b', 'application/x-mobipocket-ebook')).toBeNull()
+    expect(buildOpdsFileName('书名', '/a/b', 'application/x-unknown-book')).toBeNull()
   })
 
   it('sanitizes illegal characters in title', () => {

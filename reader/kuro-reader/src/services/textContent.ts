@@ -5,7 +5,9 @@ import {
   type SanitizeOptions,
   type SanitizeSummary,
 } from '@/services/contentSanitizer';
+import { isDocxBlob, loadDocxChapters } from '@/services/docxContent';
 import { loadEpubChapters } from '@/services/epubContent';
+import { isFb2Blob, loadFB2Chapters } from '@/services/fb2Content';
 import { isMobiBlob, loadMobiChapters } from '@/services/mobiContent';
 import type { ParsedTextChapter } from '@/services/parsers/types';
 import {
@@ -113,6 +115,10 @@ export interface TextContentDetail {
   chapters: TextChapter[]
   isEpub: boolean
   isMarkdown: boolean
+  /** FB2/fbz 书（isEpub 亦为 true，走同一条保真管线）；阅读器用于标签与原版式门控 */
+  isFb2?: boolean
+  /** DOCX 书（不接原版式）；阅读器用于滚动模式格式标签 */
+  isDocx?: boolean
   sanitize: TextSanitizeStatus
 }
 
@@ -121,10 +127,13 @@ export interface TextContentDetail {
  * - text/plain blob → 直接读取（使用常见文本章节规则拆分 + A/B 类净化）
  * - text/markdown blob → 直接读取（Markdown 标题拆分；净化不接 MD）
  * - application/epub+zip blob → 提取 XHTML/HTML 章节（不缓存、不净化）
+ * - application/x-fictionbook(+zip) blob → FB2/fbz 保真管线（不缓存、不净化）
+ * - wordprocessingml blob → DOCX 保真管线（mammoth→HTML→Markdown；不缓存、不净化）
  *
  * TXT/Markdown 走解析结果缓存（textChapterCache）：命中即免整本解码+拆章+逐章
  * Markdown 解析——长网文开书从秒级降到一次 IDB 结构化克隆。未命中（首次/旧数据/
- * 净化 rev 变化）走原解析路径并异步回填缓存。EPUB 不缓存（图片 object URL 跨会话失效）。
+ * 净化 rev 变化）走原解析路径并异步回填缓存。EPUB/MOBI/FB2/DOCX 不缓存（章节带图片
+ * object URL，跨会话失效；fileType 非 text/* 的信任门禁双保险）。
  */
 export async function loadTextContentDetailed(bookId: string): Promise<TextContentDetail> {
   const { options, rev } = await resolveBookSanitizeOptions(bookId);
@@ -169,9 +178,15 @@ export async function loadTextContentDetailed(bookId: string): Promise<TextConte
   // MOBI 靠魔数探测（BOOKMOBI @60）：安卓选择器对 .mobi/.azw3 常给 octet-stream，
   // 沿用 EPUB 的 MIME 判别不可靠；EPUB 已按 MIME 命中的不必再读字节
   const isMobi = !isEpub && (await isMobiBlob(blob));
+  // FB2 优先 MIME（导入期归一 application/x-fictionbook+xml），MIME 缺失时嗅探
+  // <FictionBook 根元素兜底；.fbz（zip 壳）由 loader 内部按 PK 魔数分流解包
+  const isFb2 = !isEpub && !isMobi && (await isFb2Blob(blob));
+  // DOCX 优先 MIME（导入期归一 wordprocessingml），MIME 缺失时解包嗅探
+  // word/document.xml 兜底——与 EPUB/CBZ/FBZ 同为 PK 魔数，字节级不可判别
+  const isDocx = !isEpub && !isMobi && !isFb2 && (await isDocxBlob(blob));
   const isMarkdown = blobType.startsWith('text/markdown') || blobType.startsWith('text/x-markdown');
 
-  if (!isEpub && !isMobi) {
+  if (!isEpub && !isMobi && !isFb2 && !isDocx) {
     // 纯文本：使用共享的章节拆分函数
     const text = await blob.text();
     const parsedChapters = isMarkdown
@@ -199,13 +214,29 @@ export async function loadTextContentDetailed(bookId: string): Promise<TextConte
     };
   }
 
-  // EPUB/MOBI：走保真管线（XHTML → Markdown + 图片 object URL），复用 Markdown 分页/渲染
+  // EPUB/MOBI/FB2/DOCX：走保真管线（XHTML → Markdown + 图片 object URL），复用 Markdown 分页/渲染。
+  // 产物含运行期 object URL，同 EPUB 投毒判例不进 textChapterCache——FB2/DOCX MIME 非
+  // text/*，warmTextChapterCache 与缓存信任门禁（cached.fileType 以 text/ 开头）天然拦截。
+  // EPUB/MOBI/FB2 isEpub=true（共享 foliate 原版式）；DOCX 不接原版式（mammoth 产物
+  // 非 foliate 可渲染）isEpub 恒 false，避免原版式入口开启后白屏
+  if (isDocx) {
+    try {
+      const chapters = await loadDocxChapters(blob);
+      return { chapters, isEpub: false, isDocx: true, isMarkdown: false, sanitize: EMPTY_SANITIZE_STATUS };
+    } catch {
+      return { chapters: [{ id: 'ch1', title: '正文', content: 'DOCX 解析失败' }], isEpub: false, isDocx: true, isMarkdown: false, sanitize: EMPTY_SANITIZE_STATUS };
+    }
+  }
   try {
-    const chapters = isMobi ? await loadMobiChapters(blob) : await loadEpubChapters(blob);
-    return { chapters, isEpub: true, isMarkdown: false, sanitize: EMPTY_SANITIZE_STATUS };
+    const chapters = isMobi
+      ? await loadMobiChapters(blob)
+      : isFb2
+        ? await loadFB2Chapters(blob)
+        : await loadEpubChapters(blob);
+    return { chapters, isEpub: true, isFb2, isMarkdown: false, sanitize: EMPTY_SANITIZE_STATUS };
   } catch {
-    const label = isMobi ? 'MOBI 解析失败' : 'EPUB 解析失败';
-    return { chapters: [{ id: 'ch1', title: '正文', content: label }], isEpub: true, isMarkdown: false, sanitize: EMPTY_SANITIZE_STATUS };
+    const label = isMobi ? 'MOBI 解析失败' : isFb2 ? 'FB2 解析失败' : 'EPUB 解析失败';
+    return { chapters: [{ id: 'ch1', title: '正文', content: label }], isEpub: true, isFb2, isMarkdown: false, sanitize: EMPTY_SANITIZE_STATUS };
   }
 }
 

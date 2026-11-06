@@ -5,8 +5,11 @@ import { GlobalWorkerOptions } from 'pdfjs-dist'
 import { describe, it, expect, beforeAll, vi } from 'vitest'
 
 import { loadEpubChapters } from '@/services/epubContent'
+import { isFb2Blob, loadFB2Chapters } from '@/services/fb2Content'
+import { getParserForFile } from '@/services/parsers'
 import { ComicArchiveParser } from '@/services/parsers/comicArchiveParser'
 import { EpubParser } from '@/services/parsers/epubParser'
+import { Fb2Parser } from '@/services/parsers/fb2Parser'
 import { loadPdfDocument } from '@/services/parsers/pdfParser'
 import { TextParser } from '@/services/parsers/textParser'
 import type { ParsedComicBook, ParsedTextBook } from '@/services/parsers/types'
@@ -298,5 +301,97 @@ describe('PDF 边界', () => {
 
   it('截断损坏 PDF：解析失败而非挂起', async () => {
     await expect(loadPdfDocument(readFileSync(join(FIXTURES, 'pdf/truncated-corrupt.pdf')))).rejects.toThrow()
+  })
+})
+
+describe('FB2/FBZ 边界', () => {
+  const fb2Parser = new Fb2Parser()
+
+  it('分派：.fb2/.fbz 命中 Fb2Parser 且不落 TextParser 兜底', () => {
+    expect(fb2Parser.canParse({ name: '书.fb2' })).toBe(true)
+    expect(fb2Parser.canParse({ name: '书.FBZ' })).toBe(true)
+    expect(fb2Parser.canParse({ name: '书.epub' })).toBe(false)
+    expect(getParserForFile({ name: '书.fb2' })).toBeInstanceOf(Fb2Parser)
+    expect(getParserForFile({ name: '书.fbz' })).toBeInstanceOf(Fb2Parser)
+    expect(getParserForFile({ name: '书.fb2' })).not.toBeInstanceOf(TextParser)
+  })
+
+  it('判别：MIME 命中、无 MIME 嗅探 <FictionBook 根元素、他类不误判', async () => {
+    const bytes = readFileSync(join(FIXTURES, 'fb2/basic.fb2'))
+    expect(await isFb2Blob(new Blob([bytes], { type: 'application/x-fictionbook+xml' }))).toBe(true)
+    // 无 MIME（jsdom 克隆丢 type / 安卓 octet-stream 形态）：嗅探兜底
+    expect(await isFb2Blob(new Blob([bytes]))).toBe(true)
+    expect(await isFb2Blob(new Blob([bytes], { type: 'application/octet-stream' }))).toBe(true)
+    expect(await isFb2Blob(new Blob(['第一章\n这是普通 TXT。'.repeat(20)], { type: 'text/plain' }))).toBe(false)
+    expect(await isFb2Blob(new Blob([new Uint8Array([1, 2, 3])]))).toBe(false)
+  })
+
+  it('判别链回归：DEFLATE fbz 靠 FBZ_MIME 短路判真（嗅探对压缩流不可达，STORE 头部裸露是巧合命中）', async () => {
+    // DEFLATE 形态（Calibre/FBReader 等真实工具普遍如此）：内层 XML 已压缩，
+    // 首 8KB 嗅探不得到 <FictionBook——夹具自证 sniff 第三保险对 fbz 不成立
+    const deflateBytes = readFileSync(join(FIXTURES, 'fbz/deflate.fbz'))
+    expect(deflateBytes.slice(0, 8192).toString('latin1')).not.toContain('<FictionBook')
+    // 导入期 Fb2Parser 与云端 guessBookMimeType 对 .fbz 落库的正是 FBZ_MIME：
+    // 判别链（textContent isFb2Blob）必须靠它短路，否则 DEFLATE fbz 掉进 TXT 分支全书乱码
+    expect(await isFb2Blob(new Blob([deflateBytes], { type: 'application/x-zip-compressed-fb2' }))).toBe(true)
+    // STORE 形态同走 FBZ_MIME 短路
+    const storeBytes = readFileSync(join(FIXTURES, 'fbz/basic.fbz'))
+    expect(await isFb2Blob(new Blob([storeBytes], { type: 'application/x-zip-compressed-fb2' }))).toBe(true)
+    // 已知边界（不算 bug）：MIME 缺失的 DEFLATE fbz 无第三保险可依——判 false；
+    // 这正是 MIME 短路必须存在的原因，防后人误把嗅探当可靠的 fbz 探测器
+    expect(await isFb2Blob(new Blob([deflateBytes]))).toBe(false)
+  })
+
+  it('判别：FBZ MIME 命中后 loadFB2Chapters 正确解包 DEFLATE 形态', async () => {
+    const chapters = await loadFB2Chapters(
+      new Blob([readFileSync(join(FIXTURES, 'fbz/deflate.fbz'))], { type: 'application/x-zip-compressed-fb2' }))
+    expect(chapters.map((c) => c.title)).toEqual(['第一章 长夜', '第二章 微光'])
+    expect(chapters[0]?.content).toContain('山风掠过林梢')
+  })
+
+  it('导入：标准 FB2 解析出 2 章（标题取节 title）+ 元数据/封面/原件 MIME 齐备', async () => {
+    const parsed = (await fb2Parser.parse(fileAt('fb2/basic.fb2'))) as ParsedTextBook
+    expect(parsed.format).toBe('text')
+    expect(parsed.title).toBe('FB2 夹具书')
+    expect(parsed.author).toBe('夹具 作者')
+    expect(parsed.textFile.type).toBe('application/x-fictionbook+xml')
+    expect(parsed.chapters?.map((c) => c.title)).toEqual(['第一章 长夜', '第二章 微光'])
+    expect(parsed.chapters?.[0]?.content).toContain('山风掠过林梢')
+    // coverpage <binary> → 封面 PNG（非 0 字节默写）
+    expect(parsed.coverBlob.size).toBeGreaterThan(0)
+    expect(parsed.coverBlob.type).toBe('image/png')
+  })
+
+  it('导入：.fbz zip 壳自动解包取内含 .fb2，原件按 fbz MIME 落库', async () => {
+    const parsed = (await fb2Parser.parse(fileAt('fbz/basic.fbz'))) as ParsedTextBook
+    expect(parsed.format).toBe('text')
+    expect(parsed.title).toBe('FB2 夹具书')
+    expect(parsed.chapters?.map((c) => c.title)).toEqual(['第一章 长夜', '第二章 微光'])
+    expect(parsed.textFile.type).toBe('application/x-zip-compressed-fb2')
+  })
+
+  it('导入：非 XML 冒充与空 body 均**报错**而非静默入库', async () => {
+    await expect(fb2Parser.parse(fileAt('fb2/corrupt-not-xml.fb2'))).rejects.toThrow()
+    await expect(fb2Parser.parse(fileAt('fb2/empty-body.fb2'))).rejects.toThrow(/FB2 内容为空/)
+  })
+
+  it('阅读：保真管线产出 Markdown 章节（标题/正文/插图 objectURL 化/结构文档）', async () => {
+    // 无 MIME 的裸 Blob：loadFB2Chapters 按字节流判定，不依赖 type
+    const chapters = await loadFB2Chapters(new Blob([readFileSync(join(FIXTURES, 'fb2/basic.fb2'))]))
+    expect(chapters.map((c) => c.title)).toEqual(['第一章 长夜', '第二章 微光'])
+    expect(chapters[0]?.content).toContain('# 第一章 长夜')
+    expect(chapters[0]?.content).toContain('山风掠过林梢')
+    // <binary> data URI 已 objectURL 化进 markdown（不在正文字符串里驻留大段 base64）
+    expect(chapters[0]?.content).toMatch(/!\[插图一\]\(blob:/)
+    expect(chapters[0]?.content).not.toContain('data:image')
+    expect(chapters[0]?.markdownDocument?.blocks.length).toBeGreaterThan(0)
+    expect(chapters[1]?.content).toContain('# 第二章 微光')
+    expect(chapters[1]?.content).toContain('堤岸尽头的路灯下')
+  })
+
+  it('阅读：.fbz 解包后同样产出章节（zip 字节流分流）', async () => {
+    const chapters = await loadFB2Chapters(new Blob([readFileSync(join(FIXTURES, 'fbz/basic.fbz'))]))
+    expect(chapters.map((c) => c.title)).toEqual(['第一章 长夜', '第二章 微光'])
+    expect(chapters[0]?.content).toContain('山风掠过林梢')
   })
 })

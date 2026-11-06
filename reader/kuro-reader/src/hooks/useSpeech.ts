@@ -25,9 +25,22 @@ import { useAppStore } from '@/stores/useAppStore';
 
 /** 单个语音分块上限（字符）：规避长文本单 utterance 的浏览器限制与中断问题 */
 const CHUNK_MAX_LENGTH = 200;
-/** 倍速档位（数值即业务语义，豁免魔数检查） */
+/** 倍速档位（数值即业务语义，豁免魔数检查）——0.75/0.9 慢档：1x 原速对中文听书偏快 */
 // eslint-disable-next-line no-magic-numbers
-const RATES = [1, 1.25, 1.5, 2];
+const RATES = [0.75, 0.9, 1, 1.25, 1.5, 2];
+/** 默认倍速：0.9x 听书舒适档（用户裁定 2026-11-05：1x 默认偏快） */
+const DEFAULT_RATE = 0.9;
+/** 倍速偏好持久化（跨会话保留，免每次开 App 重调） */
+const TTS_RATE_KEY = 'kuro-reader-tts-rate';
+/** 读档：非法/缺省值回落默认档 */
+function readStoredRate(): number {
+  try {
+    const stored = Number(localStorage.getItem(TTS_RATE_KEY));
+    return RATES.includes(stored) ? stored : DEFAULT_RATE;
+  } catch {
+    return DEFAULT_RATE;
+  }
+}
 /** 播报语言 */
 const SPEECH_LANG = 'zh-CN';
 /** 系统/设备类引擎起播看门狗：窗口内未收到 onStart 即判引擎哑火（部分内核对象存在却永不发声） */
@@ -369,7 +382,7 @@ export function useSpeech(
   const supported = isWebSpeechSupported() || isNativeTtsAvailable() || isNeuralSupported();
   const [speaking, setSpeaking] = useState(false);
   const [paused, setPaused] = useState(false);
-  const [rate, setRate] = useState(RATES[0]);
+  const [rate, setRate] = useState(readStoredRate);
   const [currentIndex, setCurrentIndex] = useState<number | null>(null);
   const [currentChunkRange, setCurrentChunkRange] = useState<{ start: number; end: number } | null>(null);
   const [chunkCount, setChunkCount] = useState(0);
@@ -379,7 +392,7 @@ export function useSpeech(
   const sessionRef = useRef(0);
   const chunksRef = useRef<SpeechChunk[]>([]);
   const indexRef = useRef(0);
-  const rateRef = useRef(RATES[0]);
+  const rateRef = useRef(readStoredRate());
   const baseOffsetRef = useRef(0);
   const engineRef = useRef<TtsEngine | null>(null);
   const speakingRef = useRef(false);
@@ -705,6 +718,8 @@ export function useSpeech(
     const next = RATES[(RATES.indexOf(rateRef.current) + 1) % RATES.length];
     rateRef.current = next;
     setRate(next);
+    // 偏好落盘：下次开 App 直接续用（非法环境静默容忍）
+    try { localStorage.setItem(TTS_RATE_KEY, String(next)); } catch { /* 私隐模式等 */ }
     // 暂停中调倍速：不出声（原实现会立刻开播但 UI 仍显示暂停）；标记后由
     // resume 以新倍速重播当前块（停顿窗口内暂停时由补推路径直接以新倍速推进）
     if (pausedRef.current) {

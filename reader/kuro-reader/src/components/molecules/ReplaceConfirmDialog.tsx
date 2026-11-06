@@ -40,7 +40,11 @@ export const ReplaceConfirmDialog: React.FC<ReplaceConfirmDialogProps> = ({ pend
         onClick={(e) => e.stopPropagation()}
       >
         <h3 className="font-display text-headline-md text-primary mb-2">{t('这本书已经在书架上')}</h3>
-        <p className="font-body text-body-md text-on-surface-variant mb-4">{t('是同一本换了新文件（追更），还是另一本同名书？')}</p>
+        <p className="font-body text-body-md text-on-surface-variant mb-4">
+          {pending.contentMatch
+            ? t('书架已有内容完全相同的书：《{{existingTitle}}》（内容指纹一致）。要替换它，还是另藏一本？', { existingTitle: pending.existingTitle })
+            : t('是同一本换了新文件（追更），还是另一本同名书？')}
+        </p>
 
         <div className="rounded-card bg-surface-container px-4 py-3 mb-4">
           <div className="grid grid-cols-[5rem_1fr_1fr] gap-2 pb-1.5 border-b border-outline-variant">

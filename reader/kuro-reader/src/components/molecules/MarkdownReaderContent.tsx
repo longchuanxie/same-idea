@@ -28,6 +28,8 @@ export interface MarkdownReaderContentProps {
   measurementMode?: boolean
   /** 听书跟读高亮：章节坐标系中的当前播报范围（章节全文 document.text 的偏移） */
   highlightRange?: { start: number; end: number } | null
+  /** 纸型插图滤镜（paperConfig.imageFilter）：夜读纸等暗色纸型下压暗插图，与底色/墨色同属纸型语义 */
+  imageFilter?: string
   onAnnotationClick: (annotation: Annotation) => void
   onInternalLink?: (href: string) => void
 }
@@ -61,10 +63,12 @@ interface MarkdownImageProps {
   paginated?: boolean
   /** 独图块（段落里只有这张图）：块级形态，水平居中 */
   blockLevel?: boolean
+  /** 纸型插图滤镜：暗色纸型下压暗插图（夜读纸 brightness(0.82)），底色已暗而图仍原亮度会刺眼 */
+  imageFilter?: string
   onZoom?: (source: string, alt: string) => void
 }
 
-const MarkdownImage: FC<MarkdownImageProps> = ({ span, measurementMode, paginated, blockLevel, onZoom }) => {
+const MarkdownImage: FC<MarkdownImageProps> = ({ span, measurementMode, paginated, blockLevel, imageFilter, onZoom }) => {
   const [failed, setFailed] = useState(false)
   const source = span.href?.trim() ?? ''
   const alt = span.alt || t('Markdown 图片')
@@ -88,6 +92,7 @@ const MarkdownImage: FC<MarkdownImageProps> = ({ span, measurementMode, paginate
       title={span.title ?? undefined}
       width={dimensions?.width}
       height={dimensions?.height}
+      style={imageFilter ? { filter: imageFilter } : undefined}
       // 测量容器常驻屏幕外，lazy 图永远不会进入视口也就永远不会加载，
       // 分页测量只能拿到占位高度 → 渲染页被真实图高撑爆、底部正文被裁；
       // 分页阅读的渲染页同样 eager：翻页即出图，且图高在页容量自检前就绪，
@@ -132,7 +137,7 @@ function wrapWithMarkdownSpan(
   onInternalLink?: (href: string) => void,
   measurementMode?: boolean,
   paginated?: boolean,
-  imageOptions?: { blockLevel?: boolean; onZoom?: (source: string, alt: string) => void }
+  imageOptions?: { blockLevel?: boolean; imageFilter?: string; onZoom?: (source: string, alt: string) => void }
 ): ReactNode {
   switch (span.type) {
     case 'strong':
@@ -171,6 +176,7 @@ function wrapWithMarkdownSpan(
           measurementMode={measurementMode}
           paginated={paginated}
           blockLevel={imageOptions?.blockLevel}
+          imageFilter={imageOptions?.imageFilter}
           onZoom={imageOptions?.onZoom}
         />
       )
@@ -230,6 +236,7 @@ export const MarkdownReaderContent: FC<MarkdownReaderContentProps> = ({
   paginated = false,
   measurementMode = false,
   highlightRange = null,
+  imageFilter,
   onAnnotationClick,
   onInternalLink,
 }) => {
@@ -258,6 +265,7 @@ export const MarkdownReaderContent: FC<MarkdownReaderContentProps> = ({
           && document.text.slice(spans[0].end, block.end).trim() === ''
         const imageOptions = {
           blockLevel: isImageOnlyBlock,
+          imageFilter,
           onZoom: (source: string, alt: string) => setZoomedImage({ source, alt }),
         }
         const blockAnnotations = annotations.filter(

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode , FC, MouseEvent, TouchEvent } from 'react';
 
+import { t } from '@/i18n';
 import { cn } from '@/utils/cn';
 import type { PaperTextureConfig } from '@/utils/paperTexture';
 
@@ -25,6 +26,10 @@ interface HorizontalReaderViewProps {
   onImageClick: (pageIndex: number, event: MouseEvent) => void;
   /** 页面级叠加层渲染槽（PDF 文字层等；返回内容将绝对定位于页图之上） */
   renderPageOverlay?: (pageIndex: number) => ReactNode;
+  /** 该页是否装载失败（失败页渲染错误占位而非永久转圈） */
+  isPageFailed?: (pageIndex: number) => boolean;
+  /** 重试装载失败页 */
+  onRetryPage?: (pageIndex: number) => void;
 }
 
 const HORIZONTAL_VIEW_CLASSES = 'w-full h-full flex items-center justify-center overflow-hidden touch-none px-1 sm:px-2';
@@ -78,6 +83,8 @@ export const HorizontalReaderView: FC<HorizontalReaderViewProps> = ({
   onSurfaceTouchEnd,
   onImageClick,
   renderPageOverlay,
+  isPageFailed,
+  onRetryPage,
 }) => {
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const suppressClickUntilRef = useRef(0);
@@ -243,6 +250,14 @@ export const HorizontalReaderView: FC<HorizontalReaderViewProps> = ({
                     />
                     {renderPageOverlay?.(pageNumber - 1)}
                   </div>
+                ) : isPageFailed?.(pageNumber - 1) ? (
+                  <div className={cn(LOADING_SLOT_CLASSES, 'flex-col gap-2')} style={loadingSlotStyle}>
+                    <span className="material-symbols-outlined text-on-surface-variant text-3xl">image_not_supported</span>
+                    <p className="font-label text-label-sm text-on-surface-variant">{t('本页加载失败')}</p>
+                    {onRetryPage && (
+                      <button className="btn-secondary px-4 py-1.5 btn-sm" onClick={() => onRetryPage(pageNumber - 1)}>{t('重试')}</button>
+                    )}
+                  </div>
                 ) : (
                   <div className={LOADING_SLOT_CLASSES} style={loadingSlotStyle}>
                     <span className="material-symbols-outlined text-on-surface-variant text-3xl animate-spin">progress_activity</span>
@@ -271,6 +286,14 @@ export const HorizontalReaderView: FC<HorizontalReaderViewProps> = ({
             onClick={(event) => handleImageClick(currentPage - 1, event)}
           />
           {renderPageOverlay?.(currentPage - 1)}
+        </div>
+      ) : isPageFailed?.(currentPage - 1) ? (
+        <div className={LOADING_FALLBACK_CLASSES}>
+          <span className="material-symbols-outlined text-on-surface-variant text-4xl">image_not_supported</span>
+          <p className="font-label text-label-sm text-on-surface-variant">{t('本页加载失败')}</p>
+          {onRetryPage && (
+            <button className="btn-secondary px-4 py-1.5 btn-sm" onClick={() => onRetryPage(currentPage - 1)}>{t('重试')}</button>
+          )}
         </div>
       ) : (
         <div className={LOADING_FALLBACK_CLASSES}>

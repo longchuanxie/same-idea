@@ -10,6 +10,11 @@ declare module 'foliate-js/mobi.js' {
   }
 }
 
+// FB2 解析的消费面在 src/services/fb2Content.ts 的 Fb2Book/Fb2Section 接口里收敛
+declare module 'foliate-js/fb2.js' {
+  export const makeFB2: (blob: Blob) => Promise<unknown>
+}
+
 interface ImportMetaEnv {
   readonly VITE_FTP_PROXY_URL: string;
 }

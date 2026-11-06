@@ -1,5 +1,5 @@
 /**
- * 测试夹具生成器：产出漫画压缩包、多编码文本、EPUB、PDF 等边界场景文件。
+ * 测试夹具生成器：产出漫画压缩包、多编码文本、EPUB、PDF、FB2 等边界场景文件。
  *
  * 用法：node scripts/generate-test-fixtures.mjs
  * 输出：test-fixtures/{comics,text,markdown,epub,pdf,loose-images}/
@@ -403,7 +403,164 @@ async function writeMobiFixtures() {
   write('mobi/fixture.mobi', mobi);
 }
 
+/** FictionBook 2.0 骨架（两节带 title + 首节插图 + coverpage，皆引用 <binary> base64 PNG） */
+function buildFb2Xml() {
+  const coverPng = makePng(60, 20, 0x6b, 0x4a, 0x36);
+  const inlinePng = makePng(40, 16, 0x3a, 0x5a, 0x4c);
+  const toB64 = (buf) => buf.toString('base64');
+  const xml = `<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+  <description>
+    <title-info>
+      <author><first-name>夹具</first-name><last-name>作者</last-name></author>
+      <book-title>FB2 夹具书</book-title>
+      <coverpage><image l:href="#cover.png"/></coverpage>
+      <lang>zh</lang>
+    </title-info>
+    <document-info><id>fb2-fixture-001</id></document-info>
+  </description>
+  <body>
+    <section id="s1">
+      <title><p>第一章 长夜</p></title>
+      <p>山风掠过林梢，她沿着石阶向上走。</p>
+      <image l:href="#img1.png" alt="插图一"/>
+      <p>暮色从谷底漫起来。</p>
+    </section>
+    <section id="s2">
+      <title><p>第二章 微光</p></title>
+      <p>堤岸尽头的路灯下有人在等。</p>
+    </section>
+  </body>
+  <binary id="cover.png" content-type="image/png">${toB64(coverPng)}</binary>
+  <binary id="img1.png" content-type="image/png">${toB64(inlinePng)}</binary>
+</FictionBook>`;
+  // 结构自检：根元素在位 + 封面 base64 解出 PNG 魔数（89 50 4E 47）
+  if (!xml.includes('<FictionBook')) throw new Error('FB2 夹具根元素自检失败');
+  const decodedCover = Buffer.from(toB64(coverPng), 'base64');
+  if (decodedCover[0] !== 0x89 || decodedCover.toString('latin1', 1, 4) !== 'PNG') {
+    throw new Error('FB2 封面 PNG base64 自检失败');
+  }
+  return xml;
+}
+
+async function writeFb2Fixtures() {
+  const xml = buildFb2Xml();
+  write('fb2/basic.fb2', Buffer.from(xml, 'utf-8'));
+  // zip 壳变体 .fbz：内含同名 .fb2（foliate makeBook isFBZ 分支同形态）。
+  // STORE/DEFLATE 各一枚：STORE（JSZip 默认）内层 XML 头部裸露，8KB 嗅探碰巧命中；
+  // DEFLATE（Calibre/FBReader 等真实工具的普遍形态）压缩流里嗅探不可达——
+  // 阅读期 FBZ 判别必须走 FBZ_MIME 短路（isFb2Blob），此夹具守住该回归。
+  for (const [relPath, compression] of [['fbz/basic.fbz', 'STORE'], ['fbz/deflate.fbz', 'DEFLATE']]) {
+    const zip = new JSZip();
+    zip.file('book.fb2', xml, { compression });
+    const fbz = await zip.generateAsync({ type: 'nodebuffer' });
+    // 结构自检：PK 魔数 + 解包能取回含根元素的 .fb2
+    if (fbz[0] !== 0x50 || fbz[1] !== 0x4b) throw new Error('FBZ 夹具 PK 魔数自检失败');
+    const inner = await JSZip.loadAsync(fbz);
+    const innerFb2 = await inner.file('book.fb2').async('string');
+    if (!innerFb2.includes('<FictionBook')) throw new Error('FBZ 内层 .fb2 自检失败');
+    if (relPath.endsWith('deflate.fbz')) {
+      // DEFLATE 形态自检：内层已压缩，8KB 头部嗅探不得到根元素（正是 MIME 短路存在的理由）
+      const head = fbz.slice(0, 8192).toString('latin1');
+      if (head.includes('<FictionBook')) throw new Error('FBZ DEFLATE 夹具应为压缩流（嗅探不可达）');
+    }
+    write(relPath, fbz);
+  }
+
+  // 损坏例：非 XML 文本 → makeFB2 无 body 元素应抛错而非静默成功
+  write('fb2/corrupt-not-xml.fb2', Buffer.from('这个文件不是 XML，是纯文本冒充的 FB2。', 'utf-8'));
+  // 空书：根元素在位但 body 无任何节 → 0 章应抛错（防 0 字节封面默写入库）
+  write('fb2/empty-body.fb2', Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+  <description><title-info><book-title>空书</book-title></title-info></description>
+  <body></body>
+</FictionBook>`, 'utf-8'));
+}
+
+// ============ DOCX（Office Open XML 文字文档，mammoth 管线） ============
+const DOCX_W_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:v="urn:schemas-microsoft-com:vml"';
+const DOCX_CONTENT_TYPES = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>';
+const DOCX_ROOT_RELS = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDoc" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>';
+// mammoth 按 styles.xml 的 w:name（'heading 1/2'）而非 styleId 映射 h1/h2
+const DOCX_STYLES = '<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/></w:style></w:styles>';
+
+/**
+ * 手工构造合法的极简 DOCX（按 mammoth docx-reader 的关系链对齐）：
+ * [Content_Types].xml + _rels/.rels（指 word/document.xml）+ 正文 WML +
+ * word/_rels/document.xml.rels（styles/image 关系）+ word/media/*.png
+ * （v:imagedata 内嵌图，r:id 引用关系）。
+ */
+async function buildDocx({ paragraphs, images }) {
+  const imageRels = images.map((_, i) => `rIdImg${i + 1}`);
+  const docRels = `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>${images.map((_, i) => `<Relationship Id="rIdImg${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image${i + 1}.png"/>`).join('')}</Relationships>`;
+  const body = paragraphs.map((p) => {
+    const props = p.style ? `<w:pPr><w:pStyle w:val="${p.style}"/></w:pPr>` : '';
+    const runImage = p.imageIndex !== undefined
+      ? `<w:r><w:pict><v:shape style="width:30pt;height:10pt"><v:imagedata r:id="${imageRels[p.imageIndex]}"/></v:shape></w:pict></w:r>`
+      : '';
+    const runText = p.text ? `<w:r><w:t xml:space="preserve">${p.text}</w:t></w:r>` : '';
+    return `<w:p>${props}${runText}${runImage}</w:p>`;
+  }).join('');
+  const doc = `<?xml version="1.0"?><w:document ${DOCX_W_NS}><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>`;
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', DOCX_CONTENT_TYPES);
+  zip.file('_rels/.rels', DOCX_ROOT_RELS);
+  zip.file('word/document.xml', doc);
+  zip.file('word/_rels/document.xml.rels', docRels);
+  zip.file('word/styles.xml', DOCX_STYLES);
+  images.forEach((img, i) => zip.file(`word/media/image${i + 1}.png`, img));
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function writeDocxFixtures() {
+  const inlinePng = makePng(60, 20, 0x5a, 0x46, 0x3c);
+  const basic = await buildDocx({
+    paragraphs: [
+      { style: 'Heading1', text: '第一章 长夜' },
+      { text: '山风掠过林梢，她沿着石阶向上走。' },
+      { text: '插图：', imageIndex: 0 },
+      { style: 'Heading2', text: '小节' },
+      { style: 'Heading1', text: '第二章 微光' },
+      { text: '堤岸尽头的路灯下有人在等。' },
+    ],
+    images: [inlinePng],
+  });
+  // 结构自检：PK 魔数 + mammoth 实转（buffer/arrayBuffer 双键同 Node/浏览器判别）
+  // 出 2 个 h1 且正文在位——heading 1 样式映射与 v:imagedata 图片链路全通
+  if (basic[0] !== 0x50 || basic[1] !== 0x4b) throw new Error('DOCX 夹具 PK 魔数自检失败');
+  const mammoth = require('mammoth');
+  const probe = await mammoth.convertToHtml({ buffer: basic, arrayBuffer: basic });
+  const h1Count = (probe.value.match(/<h1>/g) || []).length;
+  if (h1Count !== 2) throw new Error(`DOCX 夹具自检失败：期望 2 个 h1，实得 ${h1Count}（HTML: ${probe.value.slice(0, 120)}）`);
+  if (!probe.value.includes('山风掠过林梢')) throw new Error('DOCX 夹具自检失败：正文缺失');
+  if (!probe.value.includes('<img')) throw new Error('DOCX 夹具自检失败：内嵌图未被识别');
+  write('docx/basic.docx', basic);
+
+  // 无标题文档：无 heading → splitMarkdownIntoChapters 回退 TXT 章节规则拆章
+  const noHeading = await buildDocx({
+    paragraphs: [
+      { text: '第一章 长夜' },
+      { text: '山风掠过林梢。' },
+      { text: '第二章 微光' },
+      { text: '堤岸尽头的路灯下有人在等。' },
+    ],
+    images: [],
+  });
+  write('docx/no-heading.docx', noHeading);
+
+  // 空书：body 只有空段落 → 0 章应抛错（防 0 字节封面默写入库）
+  const empty = await buildDocx({ paragraphs: [{ text: '' }], images: [] });
+  write('docx/empty-body.docx', empty);
+
+  // 损坏例：非 zip 文本冒充 → mammoth 解包应抛错而非静默成功
+  write('docx/corrupt-not-zip.docx', Buffer.from('这个文件不是 zip，是纯文本冒充的 DOCX。', 'utf-8'));
+}
+
   await writeMobiFixtures();
+
+  await writeFb2Fixtures();
+
+  await writeDocxFixtures();
 
   // GBK 自检
   const { TextDecoder } = globalThis;

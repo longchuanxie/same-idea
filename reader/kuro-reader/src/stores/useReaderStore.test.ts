@@ -434,4 +434,27 @@ describe('paper mode sync', () => {
     // 还原，避免污染其他用例
     useReaderStore.getState().togglePaperMode()
   })
+
+  it('页缺失进失败集合可重试：retryPage 清失败标记并重新装载', async () => {
+    stubLibrary({ book: { chapters: makeChapters() } })
+    // openBook 的首个关键页（第 0 页）仓库缺失 → 失败集合；失败页拒绝重复装载
+    pageRepoMock.getPage.mockResolvedValueOnce(undefined)
+    await useReaderStore.getState().openBook('book-1')
+    expect(useReaderStore.getState().isPageFailed(0)).toBe(true)
+    expect(useReaderStore.getState().pageUrls[0]).toBeNull()
+    const versionAfterFail = useReaderStore.getState().failedPagesVersion
+
+    pageRepoMock.getPage.mockResolvedValueOnce(new Blob(['fixed']))
+    useReaderStore.getState().retryPage(0)
+    await flushMicrotasks()
+
+    expect(useReaderStore.getState().isPageFailed(0)).toBe(false)
+    expect(useReaderStore.getState().failedPagesVersion).toBeGreaterThan(versionAfterFail)
+    expect(useReaderStore.getState().pageUrls[0]).toBeTruthy()
+
+    // 对非失败页 retryPage 是空操作（版本号不再 bump）
+    const versionStable = useReaderStore.getState().failedPagesVersion
+    useReaderStore.getState().retryPage(0)
+    expect(useReaderStore.getState().failedPagesVersion).toBe(versionStable)
+  })
 })

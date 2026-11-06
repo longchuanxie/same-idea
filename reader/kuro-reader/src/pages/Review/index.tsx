@@ -102,7 +102,6 @@ export const ReviewPage: React.FC = () => {
     }
     const stamp = new Date().toISOString().slice(0, 10).replaceAll('-', '')
     downloadTextFile(t('kuro-复习卡-{{stamp}}.tsv', { stamp: stamp }), rows.join('\n'), 'text/tab-separated-values')
-    toast(COPY.review.exportedToast)
   }
 
   const totalPlanned = (queue?.length ?? 0) + metCount

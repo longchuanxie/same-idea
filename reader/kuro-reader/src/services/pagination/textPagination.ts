@@ -138,12 +138,14 @@ export function findMaxFitLength(
  * 再回找句读微调断点。
  *
  * @param content 章节全文
- * @param fitsPage (pageText, isFirstPage) => 是否放得进一页（首页可能含章节标题）
+ * @param fitsPage (pageText, isFirstPage, pageStartOffset) => 是否放得进一页
+ *   （首页可能含章节标题；pageStartOffset 为该页在章节全文中的绝对起始偏移，
+ *   供渲染/测量镜像判定「页首是否为段首」——跨页续段不带缩进）
  * @param options.maxPageLength 单页容量上界（字符），用于收窄二分窗口
  */
 export function splitTextIntoPages(
   content: string,
-  fitsPage: (pageText: string, isFirstPage: boolean) => boolean,
+  fitsPage: (pageText: string, isFirstPage: boolean, pageStartOffset: number) => boolean,
   options: SplitTextIntoPagesOptions = {}
 ): string[] {
   const pageLengthBound = options.maxPageLength != null && options.maxPageLength > 0
@@ -157,15 +159,16 @@ export function splitTextIntoPages(
 
   while (remaining.length > 0) {
     const isFirstPage = pages.length === 0;
+    const pageStartOffset = content.length - remaining.length;
 
     // 整章直试仅在剩余 ≤ 上界时进行：剩余超过上界时单页必放不下（fits 对前缀单调），
     // 跳过可让全部测量的渲染量都收在一页量级；上界估计病态偏小时最多多切一页，不影响正确性
-    if (remaining.length <= pageLengthBound && fitsPage(remaining, isFirstPage)) {
+    if (remaining.length <= pageLengthBound && fitsPage(remaining, isFirstPage, pageStartOffset)) {
       pages.push(remaining);
       break;
     }
 
-    const best = findMaxFitLength(remaining, (prefix) => fitsPage(prefix, isFirstPage), {
+    const best = findMaxFitLength(remaining, (prefix) => fitsPage(prefix, isFirstPage, pageStartOffset), {
       maxPageLength: options.maxPageLength,
       searchHint: capacityHint,
     });
@@ -174,7 +177,7 @@ export function splitTextIntoPages(
     let splitAt = best > 0 ? findPreferredBreak(remaining, best) : MIN_TEXT_PAGE_LENGTH;
 
     // 回找句读后仍需确保放得下（极端行高抖动时逐字符回退兜底）
-    while (splitAt > MIN_TEXT_PAGE_LENGTH && !fitsPage(remaining.slice(0, splitAt), isFirstPage)) {
+    while (splitAt > MIN_TEXT_PAGE_LENGTH && !fitsPage(remaining.slice(0, splitAt), isFirstPage, pageStartOffset)) {
       splitAt--;
     }
 

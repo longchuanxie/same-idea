@@ -10,7 +10,7 @@ import {
 } from '@/services/contentSanitizer';
 import { getParserForFile } from '@/services/parsers';
 import { ComicArchiveParser } from '@/services/parsers/comicArchiveParser';
-import type { ParsedBook, ParsedTextBook } from '@/services/parsers/types';
+import type { ParsedBook } from '@/services/parsers/types';
 import { bookFileRepo } from '@/services/storage/bookFileRepo';
 import { bookRepo } from '@/services/storage/bookRepo';
 import { knowledgeRepo } from '@/services/storage/knowledgeRepo';
@@ -24,6 +24,7 @@ import { buildTextChapters, warmTextChapterCache } from '@/services/textContent'
 import { useAppStore } from '@/stores/useAppStore';
 import type { Book, Chapter, ReadingProgress, SubLibrary, Tag } from '@/types';
 import { deriveMergedBookTitle, extractArchiveChapterInfo } from '@/utils/comicChapterSplit';
+import { deriveBookId, sha256Hex } from '@/utils/contentHash';
 import { extractTitleFromFileName } from '@/utils/extractTitle';
 
 /** 替换确认弹窗的对照数据：书架现存 vs 新文件 */
@@ -36,6 +37,8 @@ export interface PendingBookReplace {
   incomingAuthor: string;
   incomingChapters: number;
   incomingFileName: string;
+  /** 内容指纹命中（哈希派生同 id）：同一本书的重导/恢复，文案按「内容完全相同」口径提示 */
+  contentMatch?: boolean;
 }
 
 export interface LibraryState {
@@ -147,6 +150,8 @@ const PERCENT_MULTIPLIER = 100;
 /** 导入归属选项：从特藏室发起导入时指定 subLibraryId，新书直接归入该特藏室 */
 export interface ImportOptions {
   subLibraryId?: string;
+  /** 撞书处理：confirm=文本追更弹替换确认（默认）；skip=撞书静默返回 null 不弹窗（批量导入逐本循环用，避免弹窗打断批次） */
+  onCollision?: 'confirm' | 'skip';
 }
 
 /** 部分成功警示文案：整体导入成功但存在被跳过/解析失败的文件时非空 */
@@ -205,18 +210,26 @@ function uniqueImportTitle(base: string, books: Book[]): string {
 }
 
 /** 替换确认挂起期间的载荷（含大体积解析产物，不入 zustand 状态避免无谓订阅） */
-let pendingReplacePayload: { parsed: ParsedTextBook; file: File; opts?: ImportOptions } | null = null;
+let pendingReplacePayload: { parsed: ParsedBook; file: File; opts?: ImportOptions; contentMatch?: boolean; contentHash?: string } | null = null;
 
 type LibraryStoreApi = Pick<StoreApi<LibraryState>, 'setState' | 'getState'>;
 
-/** 导入落库尾段：封面/格式内容/repo 持久化 + 书架状态更新（importFile 与「保留两本」共用） */
+/** 导入落库尾段：封面/格式内容/repo 持久化 + 书架状态更新（importFile 与「保留两本」共用）。
+ *  contentHash 提供时 bookId 由内容指纹派生（同内容同 id，重导/恢复/跨端进度批注自动配对）；
+ *  idOverride 供「保留两本」传带 nonce 的派生 id（否则与已有书撞 id）；
+ *  两者皆缺省（多文件路径等无单一内容语义）回退时间戳 id。 */
 async function persistParsedAsNewBook(
   parsed: ParsedBook,
   opts: ImportOptions | undefined,
   api: LibraryStoreApi,
   titleOverride?: string,
+  contentHash?: string,
+  idOverride?: string,
 ): Promise<Book> {
-  const bookId = `book-${Date.now()}-${Math.random().toString(RANDOM_ID_RADIX).substring(RANDOM_ID_SUBSTRING_START, RANDOM_ID_SUBSTRING_LENGTH)}`;
+  const bookId = idOverride
+    ?? (contentHash
+      ? deriveBookId(contentHash)
+      : `book-${Date.now()}-${Math.random().toString(RANDOM_ID_RADIX).substring(RANDOM_ID_SUBSTRING_START, RANDOM_ID_SUBSTRING_LENGTH)}`);
   const chapterId = `${bookId}-ch1`;
 
   const { book } = buildBookFromParsed(parsed, bookId);
@@ -438,10 +451,34 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
     try {
       set({ importProgress: 10 });
 
+      // 书目未就位先补载（与导入页同款防御）：books 为空时查重/指纹命中全部落空，
+      // 同哈希 id 会绕过替换确认直接覆盖库内既有书（标签/收藏随覆盖丢失）
+      if (get().books.length === 0) {
+        await get().loadBooks();
+      }
+
+      // 内容指纹：单文件导入统一以 SHA-256 派生 bookId——同内容的重导/换机恢复/跨端导入
+      // 得到同一 id，进度/批注/书签自动配对（不再随重导漂移）。哈希命中书架时与标题无关
+      // 直达替换确认，覆盖 EPUB/PDF/漫画被「仅 TXT 可替换」旧规则拦截的缺口。
+      // 代价是解析前多一次全量读（内存峰值与既有解析管线同量级，可接受）
+      const contentHash = await sha256Hex(await file.arrayBuffer());
+      const contentMatchBook = get().books.find((b) => b.id === deriveBookId(contentHash)) ?? null;
+
+      if (contentMatchBook && opts?.onCollision === 'skip') {
+        set({
+          error: t('「{{title}}」已存在于书架中', { title: contentMatchBook.title }),
+          isImporting: false,
+          importProgress: 0
+        });
+        return null;
+      }
+
       // 同标题命中不再一律拦截：文本书换新文件（追更主路径）放行到解析后再弹替换确认，
-      // 其余格式（漫画/PDF/EPUB）维持「已存在」报错
+      // 其余格式（漫画/PDF/EPUB）维持「已存在」报错——内容指纹命中者除外（哈希即身份）
       const fileTitle = extractTitleFromFileName(file.name);
-      const existingByFileTitle = get().books.find(b => b.title === fileTitle || b.title === file.name);
+      const existingByFileTitle = contentMatchBook
+        ? undefined
+        : get().books.find(b => b.title === fileTitle || b.title === file.name);
       if (existingByFileTitle && !isTextReplaceCandidate(existingByFileTitle, file)) {
         set({
           error: t('「{{title}}」已存在于书架中', { title: existingByFileTitle.title }),
@@ -476,11 +513,24 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
 
       set({ importProgress: 60 });
 
-      // 解析后再查碰撞：真实标题（EPUB/MD 内置标题）优先，文件名标题兜底
-      const existingByParsedTitle = get().books.find(b => b.title === parsed.title);
-      const collisionBook = existingByParsedTitle ?? existingByFileTitle;
+      // 解析后再查碰撞：内容指纹命中优先（同一本书的重导），真实标题（EPUB/MD 内置标题）
+      // 次之，文件名标题兜底
+      const existingByParsedTitle = contentMatchBook
+        ? undefined
+        : get().books.find(b => b.title === parsed.title);
+      const collisionBook = contentMatchBook ?? existingByParsedTitle ?? existingByFileTitle;
       if (collisionBook) {
-        if (parsed.format !== 'text' || !isTextReplaceCandidate(collisionBook, file)) {
+        // 批量导入模式：撞书计跳过，不弹替换确认打断批次
+        if (opts?.onCollision === 'skip') {
+          set({
+            error: t('「{{title}}」已存在于书架中', { title: collisionBook.title }),
+            isImporting: false,
+            importProgress: 0
+          });
+          return null;
+        }
+        // 内容指纹命中 = 同一本书重导，任何格式都进替换确认；标题命中仍仅文本追更放行
+        if (!contentMatchBook && (parsed.format !== 'text' || !isTextReplaceCandidate(collisionBook, file))) {
           set({
             error: t('「{{title}}」已存在于书架中', { title: collisionBook.title }),
             isImporting: false,
@@ -489,7 +539,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
           return null;
         }
         // 同书换新文件：导入暂停，弹「替换内容 / 保留两本 / 取消」确认（进度/标签/收藏全保留）
-        pendingReplacePayload = { parsed, file, opts: opts ?? undefined };
+        pendingReplacePayload = { parsed, file, opts: opts ?? undefined, contentMatch: Boolean(contentMatchBook), contentHash };
         set({
           pendingReplace: {
             existingBookId: collisionBook.id,
@@ -497,16 +547,17 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
             existingAuthor: collisionBook.author,
             existingChapters: collisionBook.totalChapters,
             incomingTitle: parsed.title,
-            incomingAuthor: parsed.author ?? '',
-            incomingChapters: parsed.chapters?.length ?? 0,
+            incomingAuthor: ('author' in parsed ? parsed.author : undefined) ?? '',
+            incomingChapters: ('chapters' in parsed ? parsed.chapters?.length : undefined) ?? 0,
             incomingFileName: file.name,
+            contentMatch: Boolean(contentMatchBook),
           },
           importProgress: 0,
         });
         return null;
       }
 
-      return await persistParsedAsNewBook(parsed, opts, { setState: set, getState: get });
+      return await persistParsedAsNewBook(parsed, opts, { setState: set, getState: get }, undefined, contentHash);
     } catch (e) {
       set({ error: (e as Error).message, isImporting: false, importProgress: 0 });
       return null;
@@ -531,7 +582,18 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       if (decision === 'keep-both') {
         const title = uniqueImportTitle(payload.parsed.title, get().books);
         set({ pendingReplace: null });
-        return await persistParsedAsNewBook(payload.parsed, payload.opts, { setState: set, getState: get }, title);
+        // 内容指纹派生 id 必须加 nonce：同一份文件「另藏一本」时会与已有书撞同一 id
+        const keepBothId = payload.contentHash
+          ? deriveBookId(payload.contentHash, Math.random().toString(RANDOM_ID_RADIX).substring(RANDOM_ID_SUBSTRING_START, RANDOM_ID_SUBSTRING_LENGTH))
+          : undefined;
+        return await persistParsedAsNewBook(
+          payload.parsed,
+          payload.opts,
+          { setState: set, getState: get },
+          title,
+          payload.contentHash,
+          keepBothId
+        );
       }
 
       const existing = get().books.find(b => b.id === pending.existingBookId);
@@ -540,21 +602,40 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
         return null;
       }
 
-      // 替换：同 bookId 换内容——进度锚/标签/收藏/入库时间全保留，标题作者与章节数取新文件
+      // 替换：同 bookId 换内容——进度锚/标签/收藏/入库时间全保留，标题作者与章节数取新文件。
+      // 全格式泛化（内容指纹命中使 EPUB/PDF/漫画也走此路）：清旧页数据（章节数可能变），
+      // 再按新解析产物重写——落库分支与 persistParsedAsNewBook 逐项对齐
       const { book: rebuilt } = buildBookFromParsed(payload.parsed, existing.id);
       const replaced: Book = {
         ...existing,
         title: payload.parsed.title,
-        author: payload.parsed.author || existing.author,
+        author: ('author' in payload.parsed ? payload.parsed.author : undefined) || existing.author,
         totalChapters: rebuilt.totalChapters,
         chapters: rebuilt.chapters,
       };
 
-      await bookFileRepo.save(existing.id, payload.parsed.textFile);
+      await pageRepo.deleteAllPages(existing.id);
       // 旧章节缓存必删（否则开书读到替换前的章）；在途旧预热与本次写入的理论竞态接受
       // ——预热写只在导入/开书瞬间发出，替换隔着数秒的人机确认
       await textChapterCacheRepo.delete(existing.id);
-      warmTextCacheFromParsed(existing.id, payload.parsed);
+      if (payload.parsed.format === 'comic') {
+        if (payload.parsed.chapters && payload.parsed.chapters.length > 0) {
+          for (let i = 0; i < payload.parsed.chapters.length; i++) {
+            await pageRepo.saveAllPages(existing.id, `${existing.id}-ch${i + 1}`, payload.parsed.chapters[i].imagePages);
+          }
+        } else {
+          await pageRepo.saveAllPages(existing.id, `${existing.id}-ch1`, payload.parsed.imagePages);
+        }
+      } else if (payload.parsed.format === 'pdf') {
+        await pageRepo.saveAllPages(existing.id, `${existing.id}-ch1`, payload.parsed.imagePages);
+        await bookFileRepo.save(existing.id, payload.parsed.pdfFile);
+      } else {
+        await bookFileRepo.save(existing.id, payload.parsed.textFile);
+        warmTextCacheFromParsed(existing.id, payload.parsed);
+      }
+
+      // 封面随新文件刷新：covers store 覆盖写，coverUrls 换新 object URL（旧链接在状态更新后回收）
+      await bookRepo.saveCover(existing.id, payload.parsed.coverBlob);
 
       await bookRepo.save(replaced);
 
@@ -565,12 +646,16 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       }
       recordUsageSignal('book-replace', { bookId: existing.id });
 
+      const previousCoverUrl = get().coverUrls[existing.id];
+      const coverUrl = trackCoverObjectUrl(URL.createObjectURL(payload.parsed.coverBlob));
       set((state) => ({
         books: state.books.map((b) => (b.id === replaced.id ? replaced : b)),
+        coverUrls: { ...state.coverUrls, [existing.id]: coverUrl },
         pendingReplace: null,
         isImporting: false,
         importProgress: 100,
       }));
+      if (previousCoverUrl) URL.revokeObjectURL(previousCoverUrl);
       return replaced;
     } catch (e) {
       set({ error: (e as Error).message, pendingReplace: null, isImporting: false, importProgress: 0 });

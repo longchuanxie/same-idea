@@ -148,7 +148,6 @@ export const COPY = {
     doneTitle: t('今天的复习收工了'),
     doneHint: (n: number) => t('今天见了 {{n}} 张卡。忘了的稍后会回来，别的改天见。', { n: n }),
     exportAnki: t('导出 Anki 卡组'),
-    exportedToast: t('已导出 Anki 卡组（TSV）'),
   },
   /** 划词查词与生词本（外语学习闭环） */
   vocab: {
@@ -168,7 +167,6 @@ export const COPY = {
     goReview: t('去复习'),
     notesEntry: t('生词本'),
     exportAll: t('导出生词本'),
-    exportedToast: t('已导出生词本 Markdown'),
     contextLabel: t('语境'),
   },
   /** 问藏书（RAG 问答）：答案从你的书里来 */

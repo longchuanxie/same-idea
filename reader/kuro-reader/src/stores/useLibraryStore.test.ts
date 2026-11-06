@@ -17,7 +17,7 @@ vi.mock('@/services/storage/bookRepo', () => ({
   },
 }))
 vi.mock('@/services/storage/pageRepo', () => ({
-  pageRepo: { savePage: vi.fn(), getPage: vi.fn(), saveAllPages: vi.fn() },
+  pageRepo: { savePage: vi.fn(), getPage: vi.fn(), saveAllPages: vi.fn(), deleteAllPages: vi.fn() },
 }))
 vi.mock('@/services/storage/bookFileRepo', () => ({
   bookFileRepo: { save: vi.fn(), get: vi.fn() },
@@ -64,6 +64,7 @@ import { textChapterCacheRepo } from '@/services/storage/textChapterCacheRepo'
 import { recordUsageSignal } from '@/services/telemetry/usageSignals'
 import { useLibraryStore } from '@/stores/useLibraryStore'
 import type { Book, KnowledgeArtifact, ReadingProgress, Tag } from '@/types'
+import { deriveBookId, sha256Hex } from '@/utils/contentHash'
 import { extractTitleFromFileName } from '@/utils/extractTitle'
 
 const getParserForFileMock = vi.mocked(getParserForFile)
@@ -427,6 +428,25 @@ describe('importFile', () => {
     expect(useLibraryStore.getState().error).toContain('已有书名')
     expect(bookRepoMock.saveCover).not.toHaveBeenCalled()
     expect(pageRepoMock.saveAllPages).not.toHaveBeenCalled()
+  })
+
+  it('onCollision skip：撞书静默返回 null，不挂 pendingReplace 也不入新库（批量导入逐本循环用）', async () => {
+    getParserForFileMock.mockReturnValue({
+      canParse: () => true,
+      parse: vi.fn().mockResolvedValue(textParsed),
+    })
+    resetLibraryState({ books: [makeBook({ id: 'b1', title: '测试小说' })] })
+
+    const result = await useLibraryStore.getState().importFile(
+      new File(['x'], '测试小说-v2.txt'),
+      { onCollision: 'skip' }
+    )
+
+    expect(result).toBeNull()
+    expect(useLibraryStore.getState().error).toContain('已存在于书架中')
+    expect(useLibraryStore.getState().pendingReplace).toBeNull()
+    expect(useLibraryStore.getState().isImporting).toBe(false)
+    expect(bookRepoMock.save).not.toHaveBeenCalled()
   })
 
   it('imports comic: saves pages via pageRepo and returns book', async () => {
@@ -840,5 +860,76 @@ describe('importFile 同书换新文件（M1.8 替换更新流）', () => {
     expect(state.books).toHaveLength(1)
     expect(bookRepoMock.save).not.toHaveBeenCalled()
     expect(bookFileRepoMock.save).not.toHaveBeenCalled()
+  })
+})
+
+describe('importFile 内容指纹（bookId 稳定化）', () => {
+  // 上一个 describe 的 makeTextParser 为其局部量：本块内建独立文本解析桩
+  const textParsedStub: ParsedBook = {
+    format: 'text',
+    title: '测试小说',
+    coverBlob: new Blob(['cover']),
+    textFile: new Blob(['content']),
+    textEncoding: 'utf-8',
+    author: '某作者',
+    chapters: [
+      { title: '第一章', content: '甲' },
+      { title: '第二章', content: '乙' },
+    ],
+  }
+  const makeParser = () => ({
+    canParse: () => true,
+    parse: vi.fn().mockResolvedValue(textParsedStub),
+  })
+
+  beforeEach(() => {
+    getParserForFileMock.mockReset()
+    vi.mocked(bookRepoMock.save).mockReset()
+    bookRepoMock.save.mockResolvedValue(undefined)
+    vi.mocked(bookFileRepoMock.save).mockReset()
+    bookFileRepoMock.save.mockResolvedValue(undefined)
+    vi.mocked(pageRepoMock.saveAllPages).mockReset()
+    pageRepoMock.saveAllPages.mockResolvedValue(undefined)
+  })
+
+  it('同内容重导命中哈希派生 id：任何格式（含 EPUB）都进替换确认且 contentMatch', async () => {
+    const file = new File(['epub-bytes'], '某书.epub', { type: 'application/epub+zip' })
+    const hash = await sha256Hex(await file.arrayBuffer())
+    resetLibraryState({ books: [makeBook({ id: deriveBookId(hash), title: '旧标题', format: 'text', totalChapters: 3 })] })
+    getParserForFileMock.mockReturnValue(makeParser())
+
+    const result = await useLibraryStore.getState().importFile(file)
+
+    expect(result).toBeNull()
+    const pending = useLibraryStore.getState().pendingReplace
+    // 内容指纹命中：不问格式直达替换确认（EPUB 不再被「仅 TXT 可替换」拦截）
+    expect(pending?.existingBookId).toBe(deriveBookId(hash))
+    expect(pending?.contentMatch).toBe(true)
+    expect(useLibraryStore.getState().error).toBeNull()
+  })
+
+  it('首次导入：bookId 由内容哈希派生（同内容跨端/重导天然同 id）', async () => {
+    resetLibraryState({ books: [] })
+    getParserForFileMock.mockReturnValue(makeParser())
+
+    const file = new File(['内容A'], '甲.txt')
+    const result = await useLibraryStore.getState().importFile(file)
+
+    expect(result?.id).toBe(deriveBookId(await sha256Hex(await file.arrayBuffer())))
+  })
+
+  it('同内容重导选保留两本：nonce 派生新 id，不与已有书撞 id', async () => {
+    const file = new File(['same-bytes'], 'same.txt')
+    const hash = await sha256Hex(await file.arrayBuffer())
+    const existingId = deriveBookId(hash)
+    resetLibraryState({ books: [makeBook({ id: existingId, title: '旧名', format: 'text' })] })
+    getParserForFileMock.mockReturnValue(makeParser())
+
+    await useLibraryStore.getState().importFile(file)
+    const created = await useLibraryStore.getState().resolvePendingReplace('keep-both')
+
+    expect(created?.id).not.toBe(existingId)
+    // 仍由同一内容哈希派生（带 nonce 尾）
+    expect(created?.id.startsWith(`book-${hash.slice(0, 16)}-`)).toBe(true)
   })
 })
