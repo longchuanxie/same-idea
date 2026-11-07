@@ -291,6 +291,8 @@
     position: absolute;
     top: 5px;
     left: 3px;
+    /* 竖排书脊会把图标字形旋转 90°（书签旗侧躺成怪标志），图标回正 */
+    writing-mode: horizontal-tb;
     color: rgb(var(--spine-ink));
   }
 
