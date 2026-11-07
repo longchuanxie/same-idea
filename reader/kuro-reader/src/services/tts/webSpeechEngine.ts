@@ -4,7 +4,7 @@ import { TtsCancelledError, type TtsEngine, type TtsSpeakContext, type TtsSpeakH
  *  下限 8s——Web 无原生心跳，mid-utterance onend 丢失时唯一的兜底决议来源 */
 const UTTERANCE_BASE_CHARS_PER_SEC = 4;
 const UTTERANCE_WATCHDOG_FLOOR_MS = 8000;
-/** 语速下限钳制（编排器倍速档 ≥1，防御性钳制防除零/负值） */
+/** 语速下限钳制（编排器倍速档最低 0.75x，0.5 为防御性钳制防除零/负值） */
 const UTTERANCE_RATE_FLOOR = 0.5;
 
 function estimateUtteranceWatchdogMs(text: string, rate: number): number {
@@ -48,31 +48,35 @@ export class WebSpeechEngine implements TtsEngine {
         watchdogTimer = null;
       }
     };
+    // 终态幂等（先到者胜）：看门狗补发终态后，迟到的真实 onend/onerror 若落在编排器
+    // 段间停顿窗口内（token 尚未换代），会二次回调 → 双推进跳块。每次 speak 只认一个终态
+    let settled = false;
+    const settle = (fire: () => void) => {
+      clearUtteranceWatchdog();
+      if (settled || token !== this.tokenRef) return;
+      settled = true;
+      fire();
+    };
     // 起播事件：部分内核（微信 X5 等）对象存在却永不发声，编排器以此解除看门狗；
     // 真正起播后才武装播报级上限（未起播的哑火仍由编排器 8s 看门狗负责）
     utterance.onstart = () => {
-      if (token !== this.tokenRef) return;
+      if (settled || token !== this.tokenRef) return;
       watchdogTimer = setTimeout(() => {
         watchdogTimer = null;
-        if (token !== this.tokenRef) return;
-        handlers.onDone();
+        settle(() => handlers.onDone());
       }, estimateUtteranceWatchdogMs(text, ctx.rate));
       handlers.onStart?.();
     };
     utterance.onend = () => {
-      clearUtteranceWatchdog();
-      if (token !== this.tokenRef) return;
-      handlers.onDone();
+      settle(() => handlers.onDone());
     };
     utterance.onerror = (event) => {
-      clearUtteranceWatchdog();
-      if (token !== this.tokenRef) return;
       const cause = (event as SpeechSynthesisErrorEvent).error;
-      handlers.onError(
+      settle(() => handlers.onError(
         cause === 'canceled' || cause === 'interrupted'
           ? new TtsCancelledError()
           : new Error(`浏览器语音播报失败:${cause}`)
-      );
+      ));
     };
     // 先清空残留的播报队列(上一会话/其他来源),保持每次播报从干净状态开始
     synth.cancel();

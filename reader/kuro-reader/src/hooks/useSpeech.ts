@@ -46,13 +46,23 @@ const SPEECH_LANG = 'zh-CN';
 /** 系统/设备类引擎起播看门狗：窗口内未收到 onStart 即判引擎哑火（部分内核对象存在却永不发声） */
 const VOICE_START_WATCHDOG_MS = 8000;
 /** 合成型引擎的块终态看门狗窗口（喂狗 = onDone/onError/块推进）：模型就绪后单块
- *  合成+播放的合法上界（RTF≈1 的 200 字块 ≈60s），停滞即解堵。phase 态（模型下载/
- *  管线构建/会话载入）完全豁免——那几段合法长静默由引擎自身 deadline 兜底 */
+ *  合成+播放的合法上界（RTF≈1 的 200 字块 ≈60s，按 1x 标定），停滞即解堵。phase 态（模型下载/
+ *  管线构建/会话载入）完全豁免——那几段合法长静默由引擎自身 deadline 兜底。
+ *  supertonic 180s：串行推理队列下块 N 可能排在预取后面（等合成余量 + 自身合成 + 播放），
+ *  低端机 RTF 偏高时 120s 恰好贴着合法上界（零裕量），放宽 50% 留出余量 */
 const ENGINE_BLOCK_WATCHDOG_MS: Partial<Record<TtsEngineId, number>> = {
   neural: 60000,
-  supertonic: 120000,
+  supertonic: 180000,
   server: 60000,
 };
+
+/** 块终态看门狗窗口按语速放宽：慢档拉长音频（0.75x 下 200 字块光播放即 ≈59s，
+ *  1x 标定的 60s 窗口已是负裕量，正常播放会被误杀）——窗口 ÷ 语速；快档不收窄
+ *  （窗口只管终态缺席的兜底，宁宽勿误杀）。非法语速按 1x 处理 */
+export function blockWatchdogWindowMs(baseMs: number, rate: number): number {
+  const safeRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+  return Math.round(baseMs / Math.min(safeRate, 1));
+}
 /** poke 分级升级阈值：无 phase 态且连续 N 次心跳注入无分块推进，才 dispose+重置
  *  引擎单例（合法长下载/长构建由 phase 豁免保护，不会被误杀；轻推语义保持不变） */
 const POKE_STALL_ESCALATION_THRESHOLD = 3;
@@ -473,16 +483,24 @@ export function useSpeech(
   const armBlockWatchdog = useCallback((session: number) => {
     const engine = engineRef.current;
     if (engine == null) return;
-    const windowMs = ENGINE_BLOCK_WATCHDOG_MS[engine.id];
-    if (windowMs == null || isEnginePhaseActive(engine)) return;
-    blockWatchdogRef.current = setTimeout(() => {
+    const baseWindowMs = ENGINE_BLOCK_WATCHDOG_MS[engine.id];
+    if (baseWindowMs == null || isEnginePhaseActive(engine)) return;
+    const windowMs = blockWatchdogWindowMs(baseWindowMs, rateRef.current);
+    const onExpire = () => {
       blockWatchdogRef.current = null;
       if (sessionRef.current !== session) return;
+      // phase 豁免到点复查：布防时不在 phase、此后才进入合法长静默（惰性建会话/补下载）
+      // 时只在布防点查一次会误杀——顺延一个窗口，终态仍由引擎自身 deadline 兜底
+      if (isEnginePhaseActive(engine)) {
+        blockWatchdogRef.current = setTimeout(onExpire, windowMs);
+        return;
+      }
       clearVoiceWatchdog();
       resetTtsEngineSingletons();
       if (tryNeuralFallback(t('「{{label}}」长时间无响应，已改用神经网络朗读', { label: engine.label }))) return;
       haltWithError(t('「{{label}}」长时间无响应，请换用其他发音引擎', { label: engine.label }));
-    }, windowMs);
+    };
+    blockWatchdogRef.current = setTimeout(onExpire, windowMs);
   }, [clearVoiceWatchdog, tryNeuralFallback, haltWithError]);
 
   const speakNext = useCallback(() => {

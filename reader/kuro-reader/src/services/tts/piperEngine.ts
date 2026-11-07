@@ -375,9 +375,12 @@ async function fetchModelFile(
 export async function preloadPiperModel(): Promise<void> {
   if (activeDownload) return activeDownload;
   activeDownload = (async () => {
+    /** 本次真实下载过且会话已建好：只有这种情况才广播 100（触发阅读器热切回 piper） */
+    let readyAfterDownload = false;
     try {
       // 引擎模块本身不可用（如 WASM 加载失败）即刻抛出，不落入下面的下载重试路径
       await loadModule();
+      let downloaded = false;
       if (!(await piperModelStored())) {
         fileCompletion.clear();
         emitProgress(0);
@@ -394,11 +397,15 @@ export async function preloadPiperModel(): Promise<void> {
           }
         }, () => emitProgress(PROGRESS_INDETERMINATE));
         await writeModelBlobToOpfs(`${PIPER_VOICE_ID}.onnx`, modelBlob);
-        emitProgress(100);
+        downloaded = true;
       }
       await createSession();
+      readyAfterDownload = downloaded;
     } finally {
       activeDownload = null;
+      // 100 必须在 activeDownload 释放、会话建好之后才发：阅读器收到 100 即刷新引擎选择，
+      // 此刻 isPiperDownloading() 若仍为 true，选择器回落系统语音——「下载完成自动切换」落空
+      if (readyAfterDownload) emitProgress(100);
       emitProgress(-1);
     }
   })();

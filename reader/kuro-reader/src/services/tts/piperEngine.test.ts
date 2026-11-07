@@ -355,6 +355,49 @@ describe('preloadPiperModel', () => {
     expect(seen[seen.length - 1]).toBe(-1)
   })
 
+  it('广播 100 时已退出下载态且会话已建好（阅读器据此热切回 piper，否则选择器回落系统语音）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => fakeResponse(100, 4)))
+    const mod = await loadEngine()
+    const stateAt100: Array<{ downloading: boolean; busy: boolean; sessions: number }> = []
+    const unsubscribe = mod.subscribePiperDownloadProgress((percent) => {
+      if (percent === 100) {
+        stateAt100.push({
+          downloading: mod.isPiperDownloading(),
+          busy: mod.isPiperBusy(),
+          sessions: createMock.mock.calls.length,
+        })
+      }
+    })
+    await mod.preloadPiperModel()
+    unsubscribe()
+    expect(stateAt100).toEqual([{ downloading: false, busy: false, sessions: 1 }])
+  })
+
+  it('模型已在库（未发生下载）不广播 100：无需热切换', async () => {
+    storedMock.mockResolvedValue(['zh_CN-huayan-medium'])
+    seedHealthyPiperFiles()
+    const mod = await loadEngine()
+    const seen: number[] = []
+    const unsubscribe = mod.subscribePiperDownloadProgress((percent) => seen.push(percent))
+    await mod.preloadPiperModel()
+    unsubscribe()
+    expect(seen).not.toContain(100)
+    expect(createMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('下载成功但会话构建失败不广播 100：不把阅读器切到不可用的 piper', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => fakeResponse(100, 4)))
+    createMock.mockRejectedValueOnce(new Error('session boom'))
+    const mod = await loadEngine()
+    const seen: number[] = []
+    const unsubscribe = mod.subscribePiperDownloadProgress((percent) => seen.push(percent))
+    await expect(mod.preloadPiperModel()).rejects.toThrow('session boom')
+    unsubscribe()
+    expect(seen).not.toContain(100)
+    expect(seen[seen.length - 1]).toBe(-1)
+    expect(mod.isPiperDownloading()).toBe(false)
+  })
+
   it('fetch 全部被拦（如 CORS）时回退 CapacitorHttp 原生通道完成下载', async () => {
     capacitorHttpGet.mockResolvedValue({ data: new ArrayBuffer(10) })
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch') }))

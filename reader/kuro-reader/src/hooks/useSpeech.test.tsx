@@ -1,7 +1,7 @@
 import { renderHook, act } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
-import { useSpeech, splitSpeechChunks, splitSpeechChunksWithOffsets } from '@/hooks/useSpeech'
+import { useSpeech, splitSpeechChunks, splitSpeechChunksWithOffsets, blockWatchdogWindowMs } from '@/hooks/useSpeech'
 import { collectSentenceEnds, CLAUSE_PAUSE_MS, PARAGRAPH_PAUSE_MS, SENTENCE_PAUSE_MS } from '@/services/tts/prosody'
 import { noteTtsChunkStarted, setTtsHeartbeatMissedHandler } from '@/services/tts/ttsNotification'
 import type { TtsEngine, TtsSpeakHandlers } from '@/services/tts/types'
@@ -914,6 +914,16 @@ describe('useSpeech prepare 预合成契约（注入带 prepare 的假引擎）'
 })
 
 describe('useSpeech 块终态看门狗与 poke 分级（挂死解堵）', () => {
+  it('blockWatchdogWindowMs：慢档按语速放宽、快档不收窄、非法语速按 1x', () => {
+    expect(blockWatchdogWindowMs(60000, 1)).toBe(60000);
+    expect(blockWatchdogWindowMs(60000, 0.9)).toBe(66667);
+    expect(blockWatchdogWindowMs(60000, 0.75)).toBe(80000);
+    expect(blockWatchdogWindowMs(60000, 2)).toBe(60000);
+    expect(blockWatchdogWindowMs(60000, Number.NaN)).toBe(60000);
+    expect(blockWatchdogWindowMs(60000, 0)).toBe(60000);
+    expect(blockWatchdogWindowMs(60000, -1)).toBe(60000);
+  });
+
   /** 假合成引擎：speak 只记录（终态缺席用），可注入 setRate/手动回调 */
   const makeSynthEngine = (overrides: Record<string, unknown> = {}) => {
     const handlersLog: TtsSpeakHandlers[] = [];
@@ -936,6 +946,8 @@ describe('useSpeech 块终态看门狗与 poke 分级（挂死解堵）', () => 
   it('非 phase 死队列（模型就绪、speak 永不回调且无进度）→ piper 60s 窗口内解堵：reset 单例 + 如实上报', () => {
     vi.useFakeTimers();
     try {
+      // 基准窗口按 1x 标定（慢档放宽另测）
+      localStorage.setItem('kuro-reader-tts-rate', '1');
       const onError = vi.fn();
       const { engine } = makeSynthEngine();
       fakeEngineRef.current = engine;
@@ -954,6 +966,59 @@ describe('useSpeech 块终态看门狗与 poke 分级（挂死解堵）', () => 
       expect(resetSingletonsMock.current).toHaveBeenCalledTimes(1);
     } finally {
       fakeEngineRef.current = null;
+      vi.useRealTimers();
+    }
+  });
+
+  it('慢档放宽窗口：0.75x 下 200 字块光播放≈59s，60s 基准窗口 ÷ 语速 = 80s，正常播放不被误杀', () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.setItem('kuro-reader-tts-rate', '0.75');
+      const onError = vi.fn();
+      const { engine } = makeSynthEngine();
+      fakeEngineRef.current = engine;
+      const { result } = renderHook(() => useSpeech(undefined, onError));
+      act(() => result.current.start('正文。'));
+      // 旧实现在 60s 即误杀；放宽后 79999ms 仍在合法播放窗口内
+      act(() => vi.advanceTimersByTime(79999));
+      expect(onError).not.toHaveBeenCalled();
+      expect(result.current.speaking).toBe(true);
+      expect(resetSingletonsMock.current).not.toHaveBeenCalled();
+      // 真停滞仍会在放宽后的窗口到点解堵
+      act(() => vi.advanceTimersByTime(1));
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(resetSingletonsMock.current).toHaveBeenCalledTimes(1);
+    } finally {
+      fakeEngineRef.current = null;
+      vi.useRealTimers();
+    }
+  });
+
+  it('phase 到点复查：布防后才进入合法长静默 → 到点顺延不误杀；phase 结束后再停滞一窗才解堵', () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.setItem('kuro-reader-tts-rate', '1');
+      const onError = vi.fn();
+      const { engine } = makeSynthEngine({ id: 'supertonic', label: 'Supertonic' });
+      fakeEngineRef.current = engine;
+      const { result } = renderHook(() => useSpeech(undefined, onError));
+      // 布防时不在 phase → 武装 180s 窗口
+      act(() => result.current.start('正文。'));
+      // 窗口中途引擎进入管线构建（惰性建会话类场景）
+      act(() => vi.advanceTimersByTime(100000));
+      supertonicPhase.downloading = true;
+      // 旧实现只在布防点查 phase → 180s 到点即误杀合法构建；修复后到点复查、顺延
+      act(() => vi.advanceTimersByTime(80000));
+      expect(onError).not.toHaveBeenCalled();
+      expect(resetSingletonsMock.current).not.toHaveBeenCalled();
+      expect(result.current.speaking).toBe(true);
+      // phase 结束后真停滞：顺延的窗口到点照常解堵
+      supertonicPhase.downloading = false;
+      act(() => vi.advanceTimersByTime(180000));
+      expect(resetSingletonsMock.current).toHaveBeenCalledTimes(1);
+    } finally {
+      fakeEngineRef.current = null;
+      supertonicPhase.downloading = false;
       vi.useRealTimers();
     }
   });

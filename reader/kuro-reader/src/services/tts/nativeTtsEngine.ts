@@ -18,7 +18,7 @@ const INIT_GRACE_MS = 5000;
 const INIT_RETRY_INTERVAL_MS = 400;
 /** 播报级看门狗的基准语速（中文字/秒，rate=1）：Android 系统 TTS 常见 4-5 字/秒 */
 const UTTERANCE_BASE_CHARS_PER_SEC = 4;
-/** 语速下限钳制（编排器倍速档 ≥1，防御性钳制防除零/负值） */
+/** 语速下限钳制（编排器倍速档最低 0.75x，0.5 为防御性钳制防除零/负值） */
 const UTTERANCE_RATE_FLOOR = 0.5;
 /** 播报级看门狗下限：桥接受理后 8s 内无终态即判哑火（对齐编排器起播窗口语义），
  *  叠加初始化宽限窗口——宽限重试期同样没有终态，不可被误杀 */
@@ -117,14 +117,21 @@ export class NativeTtsEngine implements TtsEngine {
     }
     // 插件无起播事件：调用即视为已起播（设备缺 TTS 引擎时 speak 会立即 reject,走 onError）
     handlers.onStart?.();
+    // 终态幂等（先到者胜）：看门狗补发终态后，迟到的 speak 决议/拒绝若落在编排器段间
+    // 停顿窗口内（token 尚未换代），会二次回调 → 双推进跳块。每次 speak 只认一个终态
+    let settled = false;
+    const settle = (fire: () => void) => {
+      if (settled || token !== this.tokenRef) return;
+      settled = true;
+      this.current = null;
+      fire();
+    };
     // 播报级看门狗：eager onStart 会解除编排器 8s 起播看门狗，此后终态保证由本引擎
     // 兜底——桥/系统 TTS 任何一侧丢失终态（onStop 不回调、PluginCall 永不 settle）时，
     // 按块长/语速 ×2 裕量补发终态，await 不再永久挂起
     let watchdogTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
       watchdogTimer = null;
-      if (token !== this.tokenRef) return;
-      this.current = null;
-      handlers.onError(new Error('系统语音长时间未播完，已中止本块'));
+      settle(() => handlers.onError(new Error('系统语音长时间未播完，已中止本块')));
     }, estimateUtteranceWatchdogMs(text, ctx.rate));
     const clearUtteranceWatchdog = () => {
       if (watchdogTimer != null) {
@@ -137,31 +144,31 @@ export class NativeTtsEngine implements TtsEngine {
       try {
         await plugin.speak({ text, lang: ctx.lang, rate: ctx.rate, pitch: ctx.pitch ?? 1 });
         clearUtteranceWatchdog();
-        if (token !== this.tokenRef) return;
-        this.current = null;
-        handlers.onDone();
+        settle(() => handlers.onDone());
         return;
       } catch (error) {
         clearUtteranceWatchdog();
-        if (token !== this.tokenRef) return;
+        // 已补发终态（看门狗先到）或会话换代：迟到拒绝一律丢弃，不进宽限重试
+        if (settled || token !== this.tokenRef) return;
         // 初始化中的拒绝在宽限窗口内重试;窗口外仍不可用判终态,出路走 TtsUnavailableError
         if (isUnavailableRejection(error) && Date.now() < graceDeadline) {
           await delay(INIT_RETRY_INTERVAL_MS);
-          if (token !== this.tokenRef) return;
+          if (settled || token !== this.tokenRef) return;
           continue;
         }
-        this.current = null;
         if (isUnavailableRejection(error)) {
-          handlers.onError(new TtsUnavailableError('本机没有可用的系统语音引擎,可在系统设置的「文字转语音」中安装或启用后重试'));
+          settle(() => handlers.onError(new TtsUnavailableError('本机没有可用的系统语音引擎,可在系统设置的「文字转语音」中安装或启用后重试')));
           return;
         }
         // 插件在 stop() 后 reject（vendored 副本 onStop 映射 + 在途 call 逐个 reject）：
         // 中止类拒绝归一为取消（编排器静默，调度链由心跳 poke 恢复），其余如实上报
         if (isCancelledRejection(error) || !(error instanceof Error) || !error.message) {
-          handlers.onError(new TtsCancelledError());
+          settle(() => handlers.onError(new TtsCancelledError()));
           return;
         }
-        handlers.onError(error);
+        // catch 变量的 instanceof 收窄不进闭包：先以 const 承接收窄后的 Error
+        const failure = error;
+        settle(() => handlers.onError(failure));
         return;
       }
     }

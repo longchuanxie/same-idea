@@ -313,4 +313,41 @@ describe('NativeTtsEngine（系统语音引擎）', () => {
     expect(onError).not.toHaveBeenCalled();
     expect(onDone).not.toHaveBeenCalled();
   });
+
+  it('终态幂等：看门狗补发 onError 后，迟到的 speak 正常决议不再二次回调（防编排器双推进跳块）', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve });
+    pluginState.speakImpl = () => gate;
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const engine = new NativeTtsEngine();
+
+    engine.speak('你好。', { rate: 1, lang: 'zh-CN' }, { onDone, onError });
+    // 看门狗先到：13s 窗口（8s 地板 + 5s 宽限）补发 onError
+    await vi.advanceTimersByTimeAsync(13000);
+    expect(onError).toHaveBeenCalledTimes(1);
+    // 迟到的真实决议到达（编排器段间停顿窗口内，token 未换代）
+    release();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it('终态幂等：onDone 先到后，看门狗到点不再补发 onError', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve });
+    pluginState.speakImpl = () => gate;
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const engine = new NativeTtsEngine();
+
+    engine.speak('你好。', { rate: 1, lang: 'zh-CN' }, { onDone, onError });
+    await vi.advanceTimersByTimeAsync(500);
+    release();
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
 });

@@ -60,7 +60,7 @@
 2. **创建应用**：默认语言选 zh-CN，名称/简介见 [store-listing.md](store-listing.md)。
 3. **Play App Signing**：首次上传 AAB 时按引导开启（推荐让 Google 托管上传密钥；本仓库 `keystore.jks` 作为上传密钥，**切勿丢失**，丢失后需重置并等待数天生效）。上传 `android/app/build/outputs/bundle/release/kuro-reader-v<版本>.aab`。
 4. **App content 逐项申报**：见 [declarations.md](declarations.md)（隐私政策 URL、Data safety、FGS、内容分级、目标受众、广告、账号删除）。
-5. **商店素材**：见 [store-listing.md](store-listing.md) 与 `assets/` 目录（icon-512、feature-graphic 已生成；截图复用 `docs/screenshots/`，注意发布前重截 v1.37 界面）。
+5. **商店素材**：见 [store-listing.md](store-listing.md) 与 `assets/` 目录（icon-512、feature-graphic 已生成；截图复用 `docs/screenshots/`，注意发布前重截 v1.38 界面）。
 6. **测试轨道**：internal → closed testing 满足个人账号门槛 → production。
 7. **审核预期**：工具类阅读器 + 权限已最小化，主要人工审查点是 FGS 演示视频与 Data safety 一致性；预发布报告（Pre-launch report）跑完无崩溃再提审。
 
