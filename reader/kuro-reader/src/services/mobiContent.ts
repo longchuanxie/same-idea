@@ -10,10 +10,12 @@
 
 import { MOBI, isMOBI } from 'foliate-js/mobi.js'
 
-import { convertXhtmlToMarkdown } from '@/services/epubContent'
+import { convertDocumentToMarkdown, convertXhtmlToMarkdown } from '@/services/epubContent'
+import { openMobi6Fast } from '@/services/mobi6Fast'
 import type { TextChapter } from '@/services/textContent'
 import { registerBlobImageDimensions } from '@/utils/imageSize'
-import { parseMarkdownDocument } from '@/utils/markdownDocument'
+import { parseMarkdownDocument, type MarkdownDocument } from '@/utils/markdownDocument'
+import { yieldToMainThread } from '@/utils/yieldToMain'
 
 /** foliate 的字体解压回调：zlib 流用浏览器原生 DecompressionStream，
  *  失败回退原字节（字体非必需资源，坏了不挡正文） */
@@ -36,8 +38,14 @@ export async function isMobiBlob(blob: Blob): Promise<boolean> {
   }
 }
 
-/** 打开 MOBI（mobi6 或 KF8），失败抛错由调用方兜底 */
+/**
+ * 打开 MOBI（mobi6 或 KF8），失败抛错由调用方兜底。
+ * 普通 MOBI6 先走自研快路径（见 mobi6Fast：foliate 打开 20MB 书实测 54 秒，
+ * 慢在全书预解压 + 反复整块拼接）；KF8/combo/异常结构回落 foliate。
+ */
 export async function openMobiBook(blob: Blob): Promise<MobiBook> {
+  const fast = await openMobi6Fast(blob);
+  if (fast) return fast;
   return new MOBI({ unzlib }).open(blob) as Promise<MobiBook>;
 }
 
@@ -57,6 +65,8 @@ interface Kf8Like {
   loadResource?: (str: string) => Promise<string>;
 }
 export interface MobiBook extends Mobi6Like, Kf8Like {
+  /** 各节 createDocument() 的文档是否按 text/html 解析（快路径为 true，转换器可直吃） */
+  sectionsParsedAsHtml?: boolean;
   sections: MobiSection[];
   metadata: {
     title?: string;
@@ -65,6 +75,9 @@ export interface MobiBook extends Mobi6Like, Kf8Like {
   };
   getCover: () => Promise<Blob | undefined>;
 }
+
+/** 逐节转换每处理这么多节让出一次主线程（分片只影响响应性，不改变产物） */
+const SECTION_CONVERT_YIELD_INTERVAL = 120;
 
 /** foliate 产物里可放行的图片链接形态 */
 const SAFE_IMAGE_PATTERN = /^(blob:|data:image\/)/i;
@@ -119,23 +132,46 @@ async function loadSectionDocument(section: MobiSection, book: MobiBook): Promis
  * 章节标题按「第 N 章」编号兜底——foliate 的 toc 依赖 INDX/guide，老 mobi 常缺，
  * 与 EPUB 无 NCX 标题时的行为一致。
  */
+/**
+ * 章节结构文档懒解析：全书 2455 章全量 parseMarkdownDocument 实测约 1 秒，
+ * 而阅读器只消费当前章（及听书预热的后一两章）——首次访问时才解析并缓存。
+ */
+function createLazyMarkdownChapter(id: string, title: string, markdown: string): TextChapter {
+  const chapter: TextChapter = { id, title, content: markdown };
+  let cached: MarkdownDocument | undefined;
+  Object.defineProperty(chapter, 'markdownDocument', {
+    enumerable: true,
+    configurable: true,
+    get: () => {
+      cached ??= parseMarkdownDocument(markdown);
+      return cached;
+    },
+  });
+  return chapter;
+}
+
 export async function loadMobiChapters(blob: Blob): Promise<TextChapter[]> {
   const book = await openMobiBook(blob);
   const chapters: TextChapter[] = [];
+  const resolveImageHref = (src: string): string | null => (SAFE_IMAGE_PATTERN.test(src) ? src : null);
+  let convertedSinceYield = 0;
   for (const section of book.sections) {
+    // 整书逐节转换是开书期最长的同步段（实测 2455 节约 1.2 秒）：每转满一档就让出主线程，
+    // 加载动画与输入不再被整段锁死（总耗时不变，只是不再一口气占满主线程）
+    if (convertedSinceYield >= SECTION_CONVERT_YIELD_INTERVAL) {
+      convertedSinceYield = 0;
+      await yieldToMainThread();
+    }
+    convertedSinceYield += 1;
     const doc = await loadSectionDocument(section, book);
     if (!doc) continue;
-    const html = new XMLSerializer().serializeToString(doc);
-    const markdown = convertXhtmlToMarkdown(html, (src) =>
-      SAFE_IMAGE_PATTERN.test(src) ? src : null);
+    // 快路径的节文档已是 text/html：直接转换，省掉「序列化 + 再解析」一趟
+    const markdown = book.sectionsParsedAsHtml
+      ? convertDocumentToMarkdown(doc, resolveImageHref)
+      : convertXhtmlToMarkdown(new XMLSerializer().serializeToString(doc), resolveImageHref);
     if (!markdown.trim()) continue;
     const chapterIndex = chapters.length + 1;
-    chapters.push({
-      id: `ch${chapterIndex}`,
-      title: `第${chapterIndex}章`,
-      content: markdown,
-      markdownDocument: parseMarkdownDocument(markdown),
-    });
+    chapters.push(createLazyMarkdownChapter(`ch${chapterIndex}`, `第${chapterIndex}章`, markdown));
   }
   if (chapters.length === 0) throw new Error('MOBI 内容为空');
   return chapters;

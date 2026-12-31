@@ -6,6 +6,9 @@
  */
 export type BookFormat = 'comic' | 'pdf' | 'text'
 
+/** 导入时用户声明的书籍类型：auto=按内容自动识别；comic=按漫画导入；text=按文本/文档导入 */
+export type ImportBookType = 'auto' | 'comic' | 'text'
+
 /**
  * 页面引用（联合类型）。
  * 渲染器根据 kind 分派到对应实现。

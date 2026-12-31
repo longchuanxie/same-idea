@@ -186,7 +186,7 @@ cd android
 cd android
 ./gradlew assembleRelease
 ```
-构建产物位于 `android/app/build/outputs/apk/release/kuro-reader-v<版本>.apk`（如 `kuro-reader-v1.38.apk`）。
+构建产物位于 `android/app/build/outputs/apk/release/kuro-reader-v<版本>.apk`（如 `kuro-reader-v1.39.apk`）。
 
 ### 构建 Google Play 上架包（AAB）
 ```bash

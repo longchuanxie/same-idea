@@ -9,6 +9,7 @@ import {
   isFb2File,
   isDocxFile,
   isSupportedBookFile,
+  matchesDeclaredBookType,
   guessBookMimeType,
   IMAGE_EXTENSIONS,
   ARCHIVE_EXTENSIONS,
@@ -144,6 +145,34 @@ describe('guessBookMimeType', () => {
     expect(guessBookMimeType('书.rar')).toBe('application/vnd.rar')
     expect(guessBookMimeType('书.pdf')).toBe('application/pdf')
     expect(guessBookMimeType('README')).toBe('')
+  })
+})
+
+describe('matchesDeclaredBookType', () => {
+  it('auto 对任何格式恒真', () => {
+    expect(matchesDeclaredBookType('书.txt', 'auto')).toBe(true)
+    expect(matchesDeclaredBookType('书.cbz', 'auto')).toBe(true)
+    expect(matchesDeclaredBookType('书.pdf', 'auto')).toBe(true)
+  })
+  it('声明漫画：压缩包/散图/PDF/EPUB 可用，其余文本家族被拒', () => {
+    expect(matchesDeclaredBookType('书.cbz', 'comic')).toBe(true)
+    expect(matchesDeclaredBookType('书.zip', 'comic')).toBe(true)
+    expect(matchesDeclaredBookType('001.jpg', 'comic')).toBe(true)
+    expect(matchesDeclaredBookType('书.pdf', 'comic')).toBe(true)
+    expect(matchesDeclaredBookType('书.epub', 'comic')).toBe(true)
+    expect(matchesDeclaredBookType('书.docx', 'comic')).toBe(false)
+    expect(matchesDeclaredBookType('书.fbz', 'comic')).toBe(false)
+  })
+  it('声明文本：文本家族与 PDF 可用，压缩包/散图被拒', () => {
+    expect(matchesDeclaredBookType('书.txt', 'text')).toBe(true)
+    expect(matchesDeclaredBookType('书.md', 'text')).toBe(true)
+    expect(matchesDeclaredBookType('书.epub', 'text')).toBe(true)
+    expect(matchesDeclaredBookType('书.mobi', 'text')).toBe(true)
+    expect(matchesDeclaredBookType('书.fb2', 'text')).toBe(true)
+    expect(matchesDeclaredBookType('书.docx', 'text')).toBe(true)
+    expect(matchesDeclaredBookType('书.pdf', 'text')).toBe(true)
+    expect(matchesDeclaredBookType('书.cbz', 'text')).toBe(false)
+    expect(matchesDeclaredBookType('001.jpg', 'text')).toBe(false)
   })
 })
 

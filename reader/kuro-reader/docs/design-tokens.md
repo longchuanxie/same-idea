@@ -27,6 +27,7 @@
 
 **0.6 结构先于颜色。** 布局安全（flex 行内色块必须 `shrink-0`）、截断（`min-w-0`）、触达（≥44px）优先于上色。结构 bug 在暗色下会伪装成"错位的阴影"，像素排查极耗时。
 → 判例：设置页印格被长文本横向压扁成竖条，用户报"阴影没对齐"。
+→ 判例（2026-12，书脊墙长书名）：固定尺寸载体上的文字必须有长度预算。竖排书脊只限高不禁折行，长书名折出紧贴的第二列、挤出书脊压到邻书（用户指认「溢出和挤压」）。裁法：按字宽算出载体放得下几个字（`utils/spineTitle.ts` 的 `fitSpineTitle`），放不下就定字数截断加省略号，不许交给 CSS 折行；字号 / 字距单一真源在 TS，经变量注入配方（`--spine-title-size/--spine-title-tracking`），JS 预算与 CSS 渲染永不漂移。
 
 **0.7 豁免必须立项。** 守卫（`lint:tokens`）拦下的写法，若确属领域需要，先在 §5 豁免表登记位置与理由，再写代码；未登记即违规。豁免随功能删除而移除。
 
@@ -134,7 +135,7 @@
 
 ### 2.7 书脊墙（Library 立体书架视图，2026-11-06 立项）
 
-配方类定义在 `index.css @layer components`（`.shelf-*`），尺寸经 CSS 变量由使用处注入（`--spine-w/--spine-h/--cover-w/--spine-c1/--spine-ink`），配方本体不含书目数据。
+配方类定义在 `index.css @layer components`（`.shelf-*`），尺寸经 CSS 变量由使用处注入（`--spine-w/--spine-h/--cover-w/--spine-c1/--spine-ink`，书名区 `--spine-title-size/--spine-title-tracking/--spine-title-top/--spine-title-bottom`），配方本体不含书目数据。
 
 | 配方 | 类 | 视觉 | 用途 |
 |---|---|---|---|
@@ -142,10 +143,24 @@
 | 层板 | `.shelf-board` | wood→wood-deep 渐变薄板 + 上沿高光 + 板下投影（wood 语义=结构，无木纹） | 每排书下的架板 |
 | 书位 | `.shelf-slot` | 自带 `perspective` 的书位（豁免见 §5）；默认态零合成层 | 单本书的落位与选中层叠 |
 | 书脊 | `.shelf-spine` | 竖排书名 + 主色渐变（`--spine-c1/c2` 内容衍生色）+ 顶部在读进度线 | 默认朝读者的 2D 书脊按钮 |
+| 书名 | `.shelf-spine-title` | 单列竖排、永不折行，居中于上/下内缩圈出的可用区（上端给收藏角标 / 进度线让位） | 2D 书脊与 3D 书脊侧面共用同一段书名 |
 | 书盒 | `.shelf-box` + `.shelf-box-front/-back/-spine/-edge` | 真 3D 长方体（preserve-3d 四面），选中时绕书脊中轴转出 28°，仅选中那本挂载合成层 | 展开的封面/厚度侧 |
-| 信息条 | `.shelf-info` | 展开态书下的书名·状态·继续阅读药丸 | 展开后的动线 |
+| 托盘 | `.shelf-tray` + `.shelf-tray-inner` | 层板下、在流内的滑出条（`max-height` 过渡；内条 `surface-bright` 卡面 + `outline-variant` 描边 + `shadow-paper`）：书名 · 状态、`btn-secondary` 书籍档案、`btn-icon` 书务菜单 | 抽出后的次级动线；在流内，展开时把下面的排推开，不压书 |
+| 压暗 | `.shelf-wall.has-open` | 未选中书脊降不透明度（亮 0.34 / 暗 0.42；只动 opacity，不加滤镜，默认态仍零合成层） | 抽出时其余书让位，视线收到转出的那本 |
 
-交互语义：点书脊=展开（全局同时只展开一本）；点封面/收起=收回；多选模式禁用展开改为点选；`prefers-reduced-motion` 时无过渡。书脊色=封面主色采样（内容衍生，见 `spinePalette.ts` 兜底色板，豁免 §5）。
+交互语义（2026-12-06 用户裁定「方案 B」；落选方向：A 点封面进书籍档案、C 点书脊直接开读 · 长按抽出）：
+
+- 点书脊 = 抽出：书盒绕书脊中轴转出封面，其余书脊压暗，层板下推出托盘；全局同时只抽出一本，再点同一书脊收回。
+- 点转出的封面 = 直接开读（书不收回）；封面按钮按进度分档为 开始阅读 / 继续阅读 / 再读一遍。
+- 托盘 = 次级动线：「书籍档案」进详情页，「⋯」开书务菜单。
+- 点空白处 / Esc = 归架；点在书盒、托盘、书务菜单上不算空白。
+- 行尾的书向右转出放不下时整盒镜像向左转（`.is-flip`），封面不出书架。
+- 托盘展开后落在视口外时，自动滚进视口。
+- 多选模式禁用抽出，点书脊 = 点选；`prefers-reduced-motion` 时无过渡。
+
+书脊色=封面主色采样（内容衍生，见 `spinePalette.ts` 兜底色板，豁免 §5）。
+
+书名长度预算（§0.6 判例）：书脊放得下的字数由 `utils/spineTitle.ts` 按书高算出——汉字步进恒为 1em + 字距，拉丁字母按宽窄分档取上界；放不下则保留前缀 + 省略号，并削掉悬空的开括号 / 分隔符。完整书名由 `aria-label` 与转出的封面承载。
 
 
 
@@ -188,7 +203,7 @@
 | `MarkdownReaderContent` mark | `bg-lamp/30` | 荧光标记=琥珀（lamp 立项豁免：非交互） |
 | `Home` 今日之灯 | `drop-shadow(lamp)` | lamp 光晕即元素本体 |
 | 阅读器全屏 chrome | 圆钮 FAB、白色浮层 | 沉浸层自有语言，不入馆内体系 |
-| `index.css` `.shelf-*` 书脊墙配方（§2.7） | `perspective` / `rotateY` / `transform-style: preserve-3d` / `translateZ` 真 3D 写法 | 立体书脊墙领域需要（2026-11-06 用户裁定立项，§0.3 判例）；书位自带透视不挂页面根，默认态零合成层 |
+| `index.css` `.shelf-*` 书脊墙配方（§2.7） | `perspective` / `rotateY` / `transform-style: preserve-3d` / `translateZ` 真 3D 写法；`scaleX(-1)` 行尾书镜像 | 立体书脊墙领域需要（2026-11-06 用户裁定立项，§0.3 判例）；书位自带透视不挂页面根，默认态零合成层；镜像随 §2.7 方案 B 落地（2026-12-06），仅用于行尾书盒与封面对翻 |
 | `src/constants/spinePalette.ts` `SPINE_FALLBACK_PALETTE`（消费方：`SpineShelfView.tsx`） | 8 色布面兜底色板 + 运行时封面主色采样 hex（`--spine-c1` 内联） | 书脊色=内容衍生色（封面本身的花色），非 UI 主题色，不入 §1 令牌；无封面书按 bookId 哈希取兜底色板 |
 
 ## 6. 新组件自查清单

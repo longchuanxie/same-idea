@@ -10,8 +10,10 @@ import { ChapterDrawer } from '@/components/molecules/ChapterDrawer';
 import { ChapterEndPrompt } from '@/components/molecules/ChapterEndPrompt';
 import { ConfirmDialog } from '@/components/molecules/ConfirmDialog';
 import { InBookSearchPanel } from '@/components/molecules/InBookSearchPanel';
+import { MarkdownMeasureArticle } from '@/components/molecules/MarkdownMeasureArticle';
 import { MarkdownReaderContent } from '@/components/molecules/MarkdownReaderContent';
 import { OriginalTextView, type OriginalTextApi, type OriginalTextLocation } from '@/components/molecules/OriginalTextView';
+import { ReaderChapterArticle } from '@/components/molecules/ReaderChapterArticle';
 import { SanitizeConfirmDialog } from '@/components/molecules/SanitizeConfirmDialog';
 import { SelectionFloatingButton } from '@/components/molecules/SelectionFloatingButton';
 import { SpeechBadge } from '@/components/molecules/SpeechBadge';
@@ -50,6 +52,7 @@ import { isProviderConfigured } from '@/services/ai/aiClient';
 import { translateSelection } from '@/services/ai/translation';
 import { lookupWord, type VocabLookupResult } from '@/services/ai/vocabLookup';
 import { revokeEpubObjectUrls } from '@/services/epubContent';
+import { measureBlockHeights } from '@/services/pagination/blockHeights';
 import {
   paginateMarkdownBlocks,
   type SplitMeasureContext,
@@ -90,6 +93,11 @@ import {
   getPaperBaseOpacity,
   getPaperConfig,
 } from '@/utils/paperTexture';
+import {
+  MEDIA_SHRINK_STEP_PX,
+  nextPageMediaShrinkPx,
+  resolveMediaMaxHeightPx,
+} from '@/utils/readerMediaFit';
 import {
   getOverallReadingPercent,
 } from '@/utils/readingProgress';
@@ -176,6 +184,8 @@ const TEXT_MEDIA_CAPTION_RESERVE_PX = 48;
 const TEXT_MEDIA_MIN_HEIGHT_PX = 160;
 /** 分页结果缓存上限（章）：签名命中直接复用，章节往返不再全章重排 */
 const PAGINATION_CACHE_LIMIT = 8;
+/** 逐块实测高度缓存上限（章）：与分页缓存同键，重跑分页免去整章强制布局 */
+const BLOCK_HEIGHT_CACHE_LIMIT = 8;
 /** 原版式进度保存防抖（relocate 高频触发，落库节流） */
 const ORIGINAL_SAVE_DEBOUNCE_MS = 1200;
 /** 整章一页自检阈值：单页文本量超过页面理论容量的倍数即判定测量不可信 */
@@ -298,9 +308,15 @@ export const TextReaderPage: React.FC = () => {
   const [pageDirection, setPageDirection] = useState<'left' | 'right' | null>(null);
   const [isPageAnimating, setIsPageAnimating] = useState(false);
   const measureRef = useRef<HTMLDivElement>(null);
+  /** 每页图片高度额外收缩（px）：渲染自检发现图片把内容挤出页底时按溢出量收缩该页图片上限，
+   *  图片等比缩小后页底文字回位；分页重排/换版式即清空（页切片变了，旧收缩不再对症） */
+  const [pageMediaShrink, setPageMediaShrink] = useState<Record<number, number>>({});
   /** 分页结果缓存：key = 书+章+全部影响布局的版式签名。命中即复用，
    *  章节抽屉往返/字号来回调/同签名重跑（resize 抖动）零测量成本 */
   const paginationCacheRef = useRef(new Map<string, string[]>());
+  /** 逐块实测高度缓存：key 与分页缓存同款（书+章+版式签名，含页高——图片最大高随页高变化）。
+   *  重跑分页（分页缓存被淘汰/未入库后的补量、模式往返）时复用，免去整章测量树的强制布局 */
+  const blockHeightCacheRef = useRef(new Map<string, number[]>());
   const markdownMeasureRef = useRef<HTMLDivElement>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -430,6 +446,8 @@ export const TextReaderPage: React.FC = () => {
         return;
       }
       setTextPages(pages);
+      // 页切片变了，旧页号上的图片收缩量不再对症（可能已不是同一段内容），清空重学
+      setPageMediaShrink({});
       // 消费了排队定位请求时（恢复/跳转的页码在本帧 setCurrentPageIndex，下一渲染才生效）：
       // 守卫 ref 延一帧置位，避免「守卫已就绪而页码 ref 仍旧值」的窗口被听书起播 begin 撞上。
       // 置位值取分页完成时的捕获章索引——rAF 里读实时 ref 会在亚帧窗口撞上切章，
@@ -1770,7 +1788,13 @@ export const TextReaderPage: React.FC = () => {
      *  裸文本测量会比真实渲染更宽更矮 → 页被塞得过满、底部正文被 overflow-hidden 裁掉。
      *  纯文本路径（block 缺省）走逐段块结构：与渲染侧 renderPlainTextParagraphs 同构，
      *  pageStartOffset 判定页首是否段首（跨页续段不带缩进） */
-    const measurePageHeight = (pageText: string, includeChapterTitle: boolean, block?: SplitMeasureContext, pageStartOffset?: number): number => {
+    const measurePageHeight = (
+      pageText: string,
+      includeChapterTitle: boolean,
+      block?: SplitMeasureContext,
+      pageStartOffset?: number,
+      prefixEndOffset?: number
+    ): number => {
       const wrapper = document.createElement('div');
 
       if (includeChapterTitle && hasMultipleChapters && currentChapter) {
@@ -1785,7 +1809,6 @@ export const TextReaderPage: React.FC = () => {
 
       if (block) {
         const contentEl = document.createElement('div');
-        contentEl.textContent = pageText;
         contentEl.style.whiteSpace = 'pre-wrap';
         contentEl.style.wordBreak = 'break-word';
         // 块样式与渲染侧 getBlockClassName/inline style 逐项对齐：
@@ -1798,6 +1821,28 @@ export const TextReaderPage: React.FC = () => {
         // 段首缩进与渲染侧对齐：仅 paragraph 块首有 2em 缩进（引用/列表不带）
         const indentApplies = block.kind === 'paragraph' && block.atBlockStart;
         contentEl.style.textIndent = firstLineIndent && indentApplies ? '2em' : '0';
+        if (block.images?.length && prefixEndOffset !== undefined) {
+          // 块内图片：前缀跨到图片起点即按实测高度占位（保持「前缀越长越高」的单调性），
+          // 断点由分页侧回退到图片边界，页内不会出现半张图；图片 span 自身的占位文本
+          // （[图片]）渲染侧不显示，这里同样剔除
+          const prefixStart = prefixEndOffset - pageText.length;
+          let cursorRel = 0;
+          block.images.forEach((image) => {
+            if (image.start >= prefixEndOffset) return;
+            const rel = Math.max(0, image.start - prefixStart);
+            if (rel > pageText.length) return;
+            const textBefore = pageText.slice(cursorRel, rel);
+            if (textBefore) contentEl.appendChild(document.createTextNode(textBefore));
+            const spacer = document.createElement('div');
+            spacer.style.height = `${image.height}px`;
+            contentEl.appendChild(spacer);
+            cursorRel = Math.min(pageText.length, Math.max(cursorRel, image.end - prefixStart));
+          });
+          const tailText = pageText.slice(cursorRel);
+          if (tailText) contentEl.appendChild(document.createTextNode(tailText));
+        } else {
+          contentEl.textContent = pageText;
+        }
         wrapper.appendChild(contentEl);
       } else {
         // 纯文本页：逐段块测量（每段独立缩进），结构与渲染侧逐项同构
@@ -1819,6 +1864,46 @@ export const TextReaderPage: React.FC = () => {
     // splitTextIntoPages 回调（纯文本路径）：block 恒缺省，页绝对起点透传给逐段测量
     const fitsPage = (pageText: string, includeChapterTitle: boolean, pageStartOffset?: number): boolean =>
       measurePageHeight(pageText, includeChapterTitle, undefined, pageStartOffset) <= pageHeight;
+
+    /** 图片单元实测高度：图本身 + 图注（block 级 span）+ 图注容器上下外边距，
+     *  与渲染侧 MarkdownImage 的 DOM 形态对齐（无图注时就是 <img> 自身） */
+    const measureImageUnitHeight = (img: HTMLElement): number => {
+      let height = img.getBoundingClientRect().height;
+      const caption = img.nextElementSibling as HTMLElement | null;
+      if (caption) {
+        const captionStyle = window.getComputedStyle(caption);
+        if (captionStyle.display === 'block') {
+          height += caption.getBoundingClientRect().height
+            + (Number.parseFloat(captionStyle.marginTop) || 0);
+        }
+      }
+      const imageWrapper = img.parentElement;
+      if (imageWrapper && imageWrapper.tagName === 'SPAN') {
+        const wrapperStyle = window.getComputedStyle(imageWrapper);
+        height += (Number.parseFloat(wrapperStyle.marginTop) || 0)
+          + (Number.parseFloat(wrapperStyle.marginBottom) || 0);
+      }
+      return height;
+    };
+
+    /** 按文档顺序给图片 span 配实测高度：测量容器里的 <img> 按 src 配对，
+     *  加载失败（渲染成提示条）/ 未渲染的记 0——与渲染侧实际占位一致 */
+    const captureImageHeights = (
+      spans: Array<{ type: string; href?: string }>,
+      container: HTMLElement
+    ): number[] => {
+      const images = Array.from(container.querySelectorAll<HTMLImageElement>('img'));
+      const used = new Set<HTMLImageElement>();
+      return spans.filter((span) => span.type === 'image').map((span) => {
+        const href = span.href?.trim() ?? '';
+        const image = images.find(
+          (el) => !used.has(el) && (el.getAttribute('src') === href || el.currentSrc === href)
+        );
+        if (!image) return 0;
+        used.add(image);
+        return measureImageUnitHeight(image);
+      });
+    };
 
     const markdownDocument = currentChapter.markdownDocument;
     const markdownMeasureEl = markdownMeasureRef.current;
@@ -1843,6 +1928,28 @@ export const TextReaderPage: React.FC = () => {
             + Number.parseFloat(titleStyle?.marginBottom || '0')
           : 0;
 
+        // 逐块实测高度：同章同版式复用上次量高结果，重跑分页不必再对整章测量树强制布局；
+        // 首次量高分片让出主线程，大章（2000+ 块）测量期间 UI 仍能响应输入与绘制
+        const cachedBlockHeights = measuredWithPendingImages
+          ? undefined
+          : blockHeightCacheRef.current.get(paginationCacheKey);
+        const blockHeights = cachedBlockHeights ?? await measureBlockHeights(
+          measuredBlocks,
+          () => runToken !== paginationRunTokenRef.current
+        );
+        // 量高期间已被更新的分页运行接管：本次结果作废（落盘会把旧章的页错标给新章）
+        if (!blockHeights) return;
+        if (!cachedBlockHeights && !measuredWithPendingImages) {
+          const heightCache = blockHeightCacheRef.current;
+          // 先删再放维持插入序：超限时淘汰最旧签名
+          heightCache.delete(paginationCacheKey);
+          heightCache.set(paginationCacheKey, blockHeights);
+          if (heightCache.size > BLOCK_HEIGHT_CACHE_LIMIT) {
+            const oldestKey = heightCache.keys().next().value;
+            if (oldestKey != null) heightCache.delete(oldestKey);
+          }
+        }
+
         // 块级切页策略（填满/搬移/超高续排/孤尾均衡/段间空白不成页）在纯函数模块里，
         // 这里只注入逐块实测高度与块内切片测量
         const pages = paginateMarkdownBlocks({
@@ -1853,14 +1960,10 @@ export const TextReaderPage: React.FC = () => {
           titleHeight,
           pageLengthUpperBound,
           endOffset: paginationEnd,
-          measureBlockHeight: (blockIndex) => {
-            const element = measuredBlocks[blockIndex];
-            const computedStyle = window.getComputedStyle(element);
-            return element.getBoundingClientRect().height
-              + Number.parseFloat(computedStyle.marginTop || '0')
-              + Number.parseFloat(computedStyle.marginBottom || '0');
-          },
-          measureSplitHeight: measurePageHeight,
+          measureBlockHeight: (blockIndex) => blockHeights[blockIndex] ?? 0,
+          imageHeights: captureImageHeights(markdownDocument.spans, markdownMeasureEl),
+          measureSplitHeight: (prefix, includeChapterTitle, context, prefixEndOffset) =>
+            measurePageHeight(prefix, includeChapterTitle, context, undefined, prefixEndOffset),
         });
         // 设备端自检：整章被收进一页说明测量高度不可信（个别 WebView 对屏外
         // 固定定位容器的高度返回异常），转投独立测量通道（scrollHeight）重切，
@@ -1910,6 +2013,7 @@ export const TextReaderPage: React.FC = () => {
     if (layoutSignatureRef.current === signature) return;
     layoutSignatureRef.current = signature;
     pageCapacityShrinkRef.current = 0;
+    setPageMediaShrink({});
   }, [fontSize, lineHeight, resolvedFontFamily, textAlign, firstLineIndent, isColumnsLayoutActive]);
 
   // 当章节或模式变化时重新分页
@@ -1960,6 +2064,8 @@ export const TextReaderPage: React.FC = () => {
           if (key.startsWith(prefix)) paginationCacheRef.current.delete(key);
         }
       }
+      // 块高同样可能是在图片未就绪时量的：整表作废（其它章的图也可能刚就绪）
+      blockHeightCacheRef.current.clear();
       preserveReadingPositionRef.current = true;
       requestAnimationFrame(() => void paginateMeasuredContent());
     };
@@ -1970,6 +2076,7 @@ export const TextReaderPage: React.FC = () => {
     // 与现有分页一致时 applyPaginationResult 原地跳过，分页变化时按偏移保留位置
     const handleFontsLoadingDone = () => {
       paginationCacheRef.current.clear();
+      blockHeightCacheRef.current.clear();
       preserveReadingPositionRef.current = true;
       requestAnimationFrame(() => void paginateMeasuredContent());
     };
@@ -2001,6 +2108,14 @@ export const TextReaderPage: React.FC = () => {
       if (hasPendingImage) return;
       let overflow = 0;
       let slack = Number.POSITIVE_INFINITY;
+      /** 本轮要写回的页图片收缩量：图片造成的溢出先由本页图片高度收缩兜底 */
+      const mediaShrinkUpdates: Record<number, number> = {};
+      const baseMediaMaxHeightPx = resolveMediaMaxHeightPx({
+        pageHeight: renderPageLayout.pageHeight,
+        capacityShrinkPx: pageCapacityShrinkRef.current,
+        captionReservePx: TEXT_MEDIA_CAPTION_RESERVE_PX,
+        minHeightPx: TEXT_MEDIA_MIN_HEIGHT_PX,
+      });
       articles.forEach((article) => {
         const articleRect = article.getBoundingClientRect();
         const padBottom = parseFloat(getComputedStyle(article).paddingBottom) || 0;
@@ -2017,10 +2132,40 @@ export const TextReaderPage: React.FC = () => {
             articleMaxBottom = Math.max(articleMaxBottom, rect.bottom);
           }
         });
-        if (articleMaxBottom <= 0) return;
-        overflow = Math.max(overflow, articleMaxBottom - boundary);
-        slack = Math.min(slack, boundary - articleMaxBottom);
+        // 图片自身也参与溢出判定：图晚到加载把整块撑高时，图与被推下去的文字一起越过裁切边界
+        const images = Array.from(article.querySelectorAll('img'));
+        const mediaMaxBottom = images.reduce(
+          (max, img) => Math.max(max, img.getBoundingClientRect().bottom),
+          0
+        );
+        const contentBottom = Math.max(articleMaxBottom, mediaMaxBottom);
+        if (contentBottom <= 0) return;
+        const articleOverflow = contentBottom - boundary;
+        if (articleOverflow > 1 && images.length > 0) {
+          const pageIndex = Number.parseInt(article.dataset.readerPageIndex ?? '', 10);
+          const nextShrink = Number.isFinite(pageIndex)
+            ? nextPageMediaShrinkPx({
+                currentShrinkPx: pageMediaShrink[pageIndex] ?? 0,
+                overflowPx: articleOverflow,
+                baseMaxHeightPx: baseMediaMaxHeightPx,
+                minHeightPx: TEXT_MEDIA_MIN_HEIGHT_PX,
+                stepPx: MEDIA_SHRINK_STEP_PX,
+              })
+            : null;
+          // 该页先靠缩图解决（图片等比缩小、页底文字回位）；缩到下限仍溢出才回落给容量自校准
+          if (nextShrink != null) {
+            mediaShrinkUpdates[pageIndex] = nextShrink;
+            return;
+          }
+        }
+        overflow = Math.max(overflow, articleOverflow);
+        // 容量回收的证据只看文字底边：纯图页的「富余」是图片高度协商的结果，不是文字度量漂移
+        if (articleMaxBottom > 0) slack = Math.min(slack, boundary - articleMaxBottom);
       });
+      if (Object.keys(mediaShrinkUpdates).length > 0) {
+        setPageMediaShrink((previous) => ({ ...previous, ...mediaShrinkUpdates }));
+        return;
+      }
       if (overflow > 1) {
         const nextShrink = pageCapacityShrinkRef.current + Math.ceil(overflow) + CAPACITY_SHRINK_STEP_PX;
         if (nextShrink > MAX_CAPACITY_SHRINK_PX) return; // 已到上限，放弃继续收缩避免循环
@@ -2046,7 +2191,7 @@ export const TextReaderPage: React.FC = () => {
       void paginateMeasuredContent();
     });
     return () => cancelAnimationFrame(frame);
-  }, [currentPageIndex, textPages, textReadingMode, currentChapter, paginateMeasuredContent]);
+  }, [currentPageIndex, textPages, textReadingMode, currentChapter, paginateMeasuredContent, pageMediaShrink, renderPageLayout]);
 
   // 翻页
   // 连滚翻页：动画期间的后续翻页暂存，动画结束立即执行（建议书 B2，替代硬拦截的生硬感）
@@ -3060,59 +3205,15 @@ export const TextReaderPage: React.FC = () => {
     );
   };
 
-  /** 无缝续读：按章渲染 article 内容（标题 + 正文 + 章级批注；听书高亮仅作用于当前章） */
-  const renderChapterArticle = (chapterIdx: number) => {
-    const chapter = chapters[chapterIdx];
-    if (!chapter) return null;
-    const content = chapter.content;
-    const chapterAnns = annotations
-      .filter((a) => a.chapterIndex === chapterIdx)
-      .map((a) => {
-        const resolved = resolveAnnotationOffsets(content, a);
-        return resolved ? { ...a, startOffset: resolved.startOffset, endOffset: resolved.endOffset } : null;
-      })
-      .filter((a): a is Annotation => a !== null)
-      .filter((a) => a.startOffset >= 0 && a.endOffset > a.startOffset)
-      .sort((a, b) => a.startOffset - b.startOffset);
-    const chapterSpeechRange = chapterIdx === currentChapterIndex ? speechRange : null;
-    return (
-      <div>
-        {hasMultipleChapters && (
-          <h2 className="text-center font-bold mb-8 opacity-80">
-            {chapter.title}
-          </h2>
-        )}
-        <div
-          data-reader-content
-          // 纯文本缩进下沉到逐段块（与分页分支同构）
-          className={chapter.markdownDocument ? 'break-words' : 'whitespace-pre-wrap break-words'}
-        >
-          {chapter.markdownDocument ? (
-            <MarkdownReaderContent
-              document={chapter.markdownDocument}
-              startOffset={TEXT_PAGE_RESET_INDEX}
-              endOffset={content.length}
-              annotations={chapterAnns}
-              color={effectiveColor}
-              firstLineIndent={firstLineIndent}
-              paginated={false}
-              highlightRange={chapterSpeechRange}
-              imageFilter={paperConfigForBg.imageFilter}
-              onAnnotationClick={setHighlightedAnnotation}
-            />
-          ) : (
-            renderPlainTextParagraphs(content, TEXT_PAGE_RESET_INDEX, content, chapterAnns, chapterSpeechRange)
-          )}
-        </div>
-      </div>
-    );
-  };
-
-  /** 图片高度上限（px 字符串）：渲染 article 与测量容器共用同公式，图高协商所见即所得 */
-  const getMediaMaxHeightPx = () => `${Math.max(
-    TEXT_MEDIA_MIN_HEIGHT_PX,
-    renderPageLayout.pageHeight - pageCapacityShrinkRef.current - TEXT_MEDIA_CAPTION_RESERVE_PX
-  )}px`;
+  /** 图片高度上限（px 字符串）：渲染 article 与测量容器共用同公式，图高协商所见即所得。
+   *  测量容器不带页号（按未收缩基准量）；渲染页叠加该页自检学到的图片收缩量 */
+  const getMediaMaxHeightPx = (pageIndex?: number) => `${resolveMediaMaxHeightPx({
+    pageHeight: renderPageLayout.pageHeight,
+    capacityShrinkPx: pageCapacityShrinkRef.current,
+    pageMediaShrinkPx: pageIndex != null ? (pageMediaShrink[pageIndex] ?? 0) : 0,
+    captionReservePx: TEXT_MEDIA_CAPTION_RESERVE_PX,
+    minHeightPx: TEXT_MEDIA_MIN_HEIGHT_PX,
+  })}px`;
 
   const renderPagedArticle = (pageIndex: number) => {
     const pageLayout = renderPageLayout;
@@ -3124,7 +3225,7 @@ export const TextReaderPage: React.FC = () => {
       WebkitUserSelect: 'text' as const,
       userSelect: 'text' as const,
       WebkitTouchCallout: 'none' as const,
-      '--reader-media-max-h': getMediaMaxHeightPx(),
+      '--reader-media-max-h': getMediaMaxHeightPx(pageIndex),
     };
 
     const articleClassName = cn(
@@ -3136,6 +3237,7 @@ export const TextReaderPage: React.FC = () => {
       return (
         <article
           data-reader-article
+          data-reader-page-index={pageIndex}
           data-chapter-index={currentChapterIndex}
           className={articleClassName}
           style={{
@@ -3160,13 +3262,18 @@ export const TextReaderPage: React.FC = () => {
           <article
             key={spreadPageIndex}
             data-reader-article
+            data-reader-page-index={spreadPageIndex}
             data-chapter-index={currentChapterIndex}
             className={cn(
               'h-full min-w-0 flex-1 overflow-hidden px-6 lg:px-10',
               spreadPageIndex === pageIndex && 'border-r border-outline-variant/30',
               textAlign === 'justify' ? 'text-justify' : 'text-left'
             )}
-            style={articleStyle}
+            // 双栏两页各自协商图片高度：右页的收缩量不能沿用左页（页号不同、溢出量不同）
+            style={{
+              ...articleStyle,
+              '--reader-media-max-h': getMediaMaxHeightPx(spreadPageIndex),
+            } as React.CSSProperties}
           >
             {textPages[spreadPageIndex]
               ? renderArticleContent(textPages[spreadPageIndex], spreadPageIndex)
@@ -3245,14 +3352,10 @@ export const TextReaderPage: React.FC = () => {
               {currentChapter.title}
             </h2>
           )}
-          <MarkdownReaderContent
+          <MarkdownMeasureArticle
             document={currentChapter.markdownDocument}
-            annotations={[]}
             color={effectiveColor}
             firstLineIndent={firstLineIndent}
-            paginated
-            measurementMode
-            onAnnotationClick={() => undefined}
           />
         </div>
       )}
@@ -3359,7 +3462,19 @@ export const TextReaderPage: React.FC = () => {
                     className={articleClassName}
                     style={articleStyle}
                   >
-                    {renderChapterArticle(idx)}
+                    {chapters[idx] && (
+                      <ReaderChapterArticle
+                        chapter={chapters[idx]}
+                        chapterIndex={idx}
+                        annotations={annotations}
+                        speechRange={idx === currentChapterIndex ? speechRange : null}
+                        showTitle={hasMultipleChapters}
+                        color={effectiveColor}
+                        firstLineIndent={firstLineIndent}
+                        imageFilter={paperConfigForBg.imageFilter}
+                        onAnnotationClick={setHighlightedAnnotation}
+                      />
+                    )}
                   </article>
                 ))}
                 {isSeamlessReading && scrollWindow.end >= chapters.length && (

@@ -23,6 +23,11 @@ import type { Annotation, Bookmark, KnowledgeArtifact, ReviewCard, VocabEntry } 
 
 vi.mock('axios')
 
+// 墓碑 90 天过期以「现在」为基准，而夹具里还有写死的 2026-08/09 日期：把时钟钉在那年九月，
+// 用例不随真实日历推进腐烂（只接管 Date，定时器仍是真的）
+vi.useFakeTimers({ toFake: ['Date'] })
+vi.setSystemTime(new Date('2026-09-06T00:00:00Z'))
+
 const BOOKMARK_TIME = '2026-08-29T10:00:00Z'
 
 const makePayload = (overrides: Partial<SyncPayload> = {}): SyncPayload => ({

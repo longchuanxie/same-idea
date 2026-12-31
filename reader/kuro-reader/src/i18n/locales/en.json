@@ -1234,5 +1234,10 @@
   "阅读进度与批注仍在；重新导入原文件后会自动接回": "Your progress and notes are safe; re-import the same file and they'll link back automatically",
   "选择播报方式": "Choose playback mode",
   "书脊视图": "Spine view",
-  "再读一遍": "Read again"
+  "再读一遍": "Read again",
+  "书籍类型": "Book Type",
+  "自动识别": "Auto-detect",
+  "文本书籍": "Text Book",
+  "「{{name}}」与所选书籍类型不匹配，请切换书籍类型或选择「自动识别」": "\"{{name}}\" does not match the selected book type. Switch the book type or choose \"Auto-detect\"",
+  "PDF、EPUB 等格式仅凭扩展名难分漫画与文本：可在此声明本次导入的类型，「自动识别」按内容判断": "PDF, EPUB and similar formats are hard to classify as comic or text by extension alone: declare this import's type here, or let Auto-detect decide by content"
 }

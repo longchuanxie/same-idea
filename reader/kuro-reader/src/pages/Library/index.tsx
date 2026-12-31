@@ -664,6 +664,8 @@ export const LibraryPage: React.FC = () => {
             selectedIds={selectedIds}
             onToggleSelect={toggleSelect}
             onContinue={(book) => navigate(readerPathForBook(book))}
+            onOpenDetail={(book) => navigate(bookDetailPath(book.id))}
+            onMenu={setMenuBook}
             bookPointerProps={handleBookPointerProps}
           />
         ) : viewMode === 'list' ? (
@@ -1010,10 +1012,12 @@ export const LibraryPage: React.FC = () => {
         }}
       />
 
-      {/* 书务情境菜单（长按/右键/⋯ 呼出）：触屏可达的关键补齐 */}
+      {/* 书务情境菜单（长按/右键/⋯ 呼出）：触屏可达的关键补齐。
+          data-shelf-overlay：书脊墙判定「点空白归架」时把这张抽屉算作选中之内 */}
       {menuBook && (
         <div
           className="fixed inset-0 z-sheet flex items-end justify-center bg-on-background/40 animate-fade-in"
+          data-shelf-overlay
           onClick={() => setMenuBook(null)}
         >
           <div

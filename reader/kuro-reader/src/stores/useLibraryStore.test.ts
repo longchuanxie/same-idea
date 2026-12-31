@@ -17,7 +17,15 @@ vi.mock('@/services/storage/bookRepo', () => ({
   },
 }))
 vi.mock('@/services/storage/pageRepo', () => ({
-  pageRepo: { savePage: vi.fn(), getPage: vi.fn(), saveAllPages: vi.fn(), deleteAllPages: vi.fn() },
+  PAGE_SAVE_BATCH_SIZE: 16,
+  pageRepo: {
+    savePage: vi.fn(),
+    getPage: vi.fn(),
+    saveAllPages: vi.fn(),
+    savePagesFrom: vi.fn(),
+    movePagesByIndices: vi.fn(),
+    deleteAllPages: vi.fn(),
+  },
 }))
 vi.mock('@/services/storage/bookFileRepo', () => ({
   bookFileRepo: { save: vi.fn(), get: vi.fn() },
@@ -554,6 +562,66 @@ describe('importFile', () => {
     expect(bookFileRepoMock.save).toHaveBeenCalledWith(result!.id, pdfParsed.pdfFile)
   })
 
+  it('声明类型随解析选项传给解析器：PDF 声明漫画按漫画入库', async () => {
+    const forcedComic: ParsedBook = {
+      format: 'comic',
+      title: '扫描漫画',
+      coverBlob: new Blob(['cover']),
+      imagePages: [new Blob(['p1'])],
+      imagePageNames: ['page-1.jpg'],
+    }
+    const parseMock = vi.fn().mockResolvedValue(forcedComic)
+    getParserForFileMock.mockReturnValue({ canParse: () => true, parse: parseMock })
+    bookRepoMock.saveCover.mockResolvedValue(undefined)
+    pageRepoMock.saveAllPages.mockResolvedValue(undefined)
+    bookRepoMock.save.mockResolvedValue(undefined)
+
+    const result = await useLibraryStore.getState().importFile(new File(['x'], '扫描漫画.pdf'), { declaredType: 'comic' })
+
+    expect(parseMock).toHaveBeenCalledWith(expect.any(File), expect.any(Function), { declaredType: 'comic' })
+    expect(result?.format).toBe('comic')
+  })
+
+  it('声明文本：TXT 放行并把声明传给解析器', async () => {
+    const parseMock = vi.fn().mockResolvedValue(textParsed)
+    getParserForFileMock.mockReturnValue({ canParse: () => true, parse: parseMock })
+    bookRepoMock.saveCover.mockResolvedValue(undefined)
+    bookFileRepoMock.save.mockResolvedValue(undefined)
+    bookRepoMock.save.mockResolvedValue(undefined)
+
+    const result = await useLibraryStore.getState().importFile(new File(['x'], '新建.txt'), { declaredType: 'text' })
+
+    expect(result?.format).toBe('text')
+    expect(parseMock).toHaveBeenCalledWith(expect.any(File), expect.any(Function), { declaredType: 'text' })
+  })
+
+  it('声明类型与源格式不相容时拒绝导入，不调用解析器', async () => {
+    const parseMock = vi.fn()
+    getParserForFileMock.mockReturnValue({ canParse: () => true, parse: parseMock })
+
+    const result = await useLibraryStore.getState().importFile(new File(['x'], '新建.txt'), { declaredType: 'comic' })
+
+    expect(result).toBeNull()
+    expect(useLibraryStore.getState().error).toContain('与所选书籍类型不匹配')
+    expect(parseMock).not.toHaveBeenCalled()
+    expect(useLibraryStore.getState().isImporting).toBe(false)
+  })
+
+  it('importFolder / importArchivesAsBook：声明文本时拒绝漫画来源', async () => {
+    const folderResult = await useLibraryStore.getState().importFolder([new File(['img'], '001.jpg')], '图集', { declaredType: 'text' })
+    expect(folderResult).toBeNull()
+    expect(useLibraryStore.getState().error).toContain('与所选书籍类型不匹配')
+
+    const mergedResult = await useLibraryStore.getState().importArchivesAsBook(
+      [new File(['x'], '夜航 第01话.cbz')],
+      '夜航',
+      { declaredType: 'text' }
+    )
+    expect(mergedResult).toBeNull()
+    expect(useLibraryStore.getState().error).toContain('与所选书籍类型不匹配')
+    expect(pageRepoMock.saveAllPages).not.toHaveBeenCalled()
+  })
+
   it('imports comic with detected chapters: saves pages per chapter id', async () => {
     const chapteredParsed: ParsedBook = {
       format: 'comic',
@@ -716,6 +784,53 @@ describe('importFile', () => {
     expect(result).not.toBeNull()
     expect(parseStreaming).toHaveBeenCalledTimes(1)
     expect(parse).not.toHaveBeenCalled()
+  })
+
+  it('流式大文件支持 pageSink：解析期经 savePagesFrom 逐批落库，落库时不再 saveAllPages', async () => {
+    const pages = [new Blob(['p1']), new Blob(['p2']), new Blob(['p3'])]
+    const parse = vi.fn()
+    const parseStreaming = vi.fn(
+      async (
+        _file: File,
+        _onProgress: (pct: number) => void,
+        options?: { pageSink?: { write: (index: number, blob: Blob) => Promise<void> } }
+      ): Promise<ParsedBook> => {
+        for (let i = 0; i < pages.length; i++) {
+          await options?.pageSink?.write(i, pages[i])
+        }
+        return {
+          format: 'comic',
+          title: '大文件',
+          coverBlob: new Blob(['cover']),
+          imagePages: [],
+          imagePageNames: ['001.jpg', '002.jpg', '003.jpg'],
+          pageRefs: pages.map((_, i) => ({ kind: 'image' as const, index: i })),
+          pagesStored: true,
+        }
+      }
+    )
+    getParserForFileMock.mockReturnValue({
+      canParse: () => true,
+      parse,
+      parseStreaming,
+      supportsPageSink: true,
+    })
+    const bigFile = new File(['x'], '大文件.cbz')
+    Object.defineProperty(bigFile, 'size', { value: 51 * 1024 * 1024 })
+    bookRepoMock.saveCover.mockResolvedValue(undefined)
+    bookRepoMock.save.mockResolvedValue(undefined)
+    pageRepoMock.saveAllPages.mockResolvedValue(undefined)
+    pageRepoMock.savePagesFrom.mockResolvedValue(undefined)
+    pageRepoMock.movePagesByIndices.mockResolvedValue(undefined)
+    pageRepoMock.deleteAllPages.mockResolvedValue(undefined)
+
+    const result = await useLibraryStore.getState().importFile(bigFile)
+
+    expect(result).not.toBeNull()
+    expect(parseStreaming).toHaveBeenCalledTimes(1)
+    expect(parse).not.toHaveBeenCalled()
+    expect(pageRepoMock.savePagesFrom).toHaveBeenCalledWith(result!.id, `${result!.id}-ch1`, 0, pages)
+    expect(pageRepoMock.saveAllPages).not.toHaveBeenCalled()
   })
 
   it('resets importing state when parser throws', async () => {

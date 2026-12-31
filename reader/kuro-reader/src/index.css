@@ -183,7 +183,9 @@
 
   /* ── 书脊墙（Library 立体书架视图，design-tokens §2.7；3D 写法豁免见 §5）──
      尺寸经 CSS 变量由 SpineShelfView 注入：--spine-w 书厚 / --spine-h 书高 /
-     --cover-w 展开封面宽 / --spine-c1 主色（内容衍生）/ --spine-ink 书脊文字色（RGB 三元组） */
+     --cover-w 展开封面宽 / --spine-c1 主色（内容衍生）/ --spine-ink 书脊文字色（RGB 三元组）/
+     --spine-title-size、--spine-title-tracking 书名字号与字距（spineTitle.ts 唯一真源）/
+     --spine-title-top、--spine-title-bottom 书名区上下内缩 */
   .shelf-rack {
     display: flex;
     align-items: flex-end;
@@ -234,31 +236,41 @@
   .shelf-spine {
     position: absolute;
     inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
     border: none;
     padding: 0;
     border-radius: 6px;
     cursor: pointer;
     writing-mode: vertical-rl;
     color: rgb(var(--spine-ink));
-    font-size: 12.5px;
+    font-size: var(--spine-title-size);
     font-weight: 600;
-    letter-spacing: 0.12em;
+    letter-spacing: var(--spine-title-tracking);
     background: linear-gradient(100deg, var(--spine-c2) 0%, var(--spine-c1) 30%, var(--spine-c1) 62%, var(--spine-c2) 100%);
     box-shadow:
       inset -1px 0 0 rgb(0 0 0 / 0.16),
       inset 1.5px 0 2px rgb(255 255 255 / 0.1),
       inset 0 0 0 1px rgb(var(--color-on-surface-faint) / 0.35);
     transform-origin: left center;
-    transition: visibility 0s 0.48s;
+    transition:
+      opacity 0.2s ease,
+      visibility 0s 0.48s;
   }
 
-  /* 竖排书名截断：超高溢出省略（收藏角标与进度线各占上下两端） */
+  /* 竖排书名：单列、永不折列（竖排折出的「第二行」是紧贴的又一列字，会挤出窄书脊）。
+     长书名由 fitSpineTitle 按书高定字数截断加省略号（spineTitle.ts）；本规则只管定位：
+     居中于上/下内缩圈出的可用区（上端给收藏角标 / 进度线让位），估算失手时 CSS 省略号兜底 */
   .shelf-spine-title {
-    max-height: calc(100% - 30px);
+    --shelf-title-line: 1.8em;
+    position: absolute;
+    top: var(--spine-title-top);
+    bottom: var(--spine-title-bottom);
+    left: calc(50% - var(--shelf-title-line) / 2);
+    width: var(--shelf-title-line);
+    line-height: var(--shelf-title-line);
+    white-space: nowrap;
     overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
   }
 
   .shelf-spine:focus-visible {
@@ -275,6 +287,15 @@
   .shelf-slot.is-open .shelf-spine {
     visibility: hidden;
     transition: none;
+  }
+
+  /* 选中一本时其余书脊退后（压暗只用透明度：不叠去饱和滤镜，免得满墙书脊各起一层合成） */
+  .shelf-wall.has-open .shelf-slot:not(.is-open) .shelf-spine {
+    opacity: 0.34;
+  }
+
+  .dark .shelf-wall.has-open .shelf-slot:not(.is-open) .shelf-spine {
+    opacity: 0.42;
   }
 
   .shelf-spine-prog {
@@ -312,6 +333,12 @@
       visibility 0s 0.48s;
   }
 
+  /* 行尾的书：整盒绕书脊中轴镜像，向左转出，封面不被屏幕右缘切掉。
+     镜像与旋转同写在一个 transform 里且顺序固定，收放之间才插值得动 */
+  .shelf-slot.is-flip .shelf-box {
+    transform: scaleX(-1) rotateY(90deg);
+  }
+
   .shelf-slot.is-open .shelf-box {
     transform: rotateY(28deg);
     visibility: visible;
@@ -320,8 +347,14 @@
       visibility 0s 0s;
   }
 
-  .shelf-slot.is-lean.is-open .shelf-box {
-    transform: rotateY(28deg);
+  .shelf-slot.is-flip.is-open .shelf-box {
+    transform: scaleX(-1) rotateY(28deg);
+  }
+
+  /* 镜像书盒里的封面内容与书脊侧面书名翻回来（书不能反着看） */
+  .shelf-slot.is-flip .shelf-cover,
+  .shelf-slot.is-flip .shelf-box-spineface .shelf-spine-title {
+    transform: scaleX(-1);
   }
 
   .shelf-box-face {
@@ -408,21 +441,18 @@
     background: linear-gradient(200deg, var(--spine-c2), color-mix(in srgb, var(--spine-c2) 78%, rgb(0 0 0)));
   }
 
-  /* 书脊侧面：与 2D 书脊同款视觉；暗色提亮一档否则与封面同明度不可辨 */
+  /* 书脊侧面：与 2D 书脊同款视觉与同一段书名；暗色提亮一档否则与封面同明度不可辨 */
   .shelf-box-spineface {
     top: 0;
     left: 0;
     height: 100%;
     width: var(--spine-w);
-    display: flex;
-    align-items: center;
-    justify-content: center;
     border-radius: 6px;
     writing-mode: vertical-rl;
     color: rgb(var(--spine-ink));
-    font-size: 12.5px;
+    font-size: var(--spine-title-size);
     font-weight: 600;
-    letter-spacing: 0.12em;
+    letter-spacing: var(--spine-title-tracking);
     background: linear-gradient(100deg, var(--spine-c2) 0%, var(--spine-c1) 30%, var(--spine-c1) 62%, var(--spine-c2) 100%);
     box-shadow:
       inset -1px 0 0 rgb(0 0 0 / 0.22),
@@ -486,30 +516,48 @@
     background: radial-gradient(50% 100% at 50% 0, rgb(0 0 0 / 0.68), transparent 78%);
   }
 
-  /* 展开后的信息条：书名·状态·继续阅读 */
-  .shelf-info {
-    position: absolute;
-    top: calc(100% + 9px);
-    left: 2px;
-    min-width: var(--cover-w);
-    opacity: 0;
-    transform: translateY(-4px);
-    pointer-events: none;
-    transition:
-      opacity 0.2s ease 0.22s,
-      transform 0.2s ease 0.22s;
+  .shelf-slot.is-open.is-flip::after {
+    left: calc(-1 * var(--cover-w) + var(--spine-w));
+    right: -4%;
   }
 
-  .shelf-slot.is-open .shelf-info {
+  /* 层板下推出的托盘（在流内：下一排被推开而不被遮挡）：书名·状态·书籍档案·书务菜单 */
+  .shelf-tray {
+    max-height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    transition:
+      max-height 0.48s cubic-bezier(0.3, 0.8, 0.3, 1),
+      visibility 0s 0.48s;
+  }
+
+  .shelf-row.has-tray .shelf-tray {
+    max-height: 96px;
+    visibility: visible;
+    transition:
+      max-height 0.48s cubic-bezier(0.3, 0.8, 0.3, 1),
+      visibility 0s 0s;
+  }
+
+  .shelf-tray-inner {
+    @apply flex items-center gap-3 mt-1.5 mb-2.5 px-3.5 py-2.5 rounded-lg border border-outline-variant bg-surface-bright shadow-paper;
+    opacity: 0;
+    transform: translateY(-6px);
+    transition:
+      opacity 0.2s ease 0.1s,
+      transform 0.2s ease 0.1s;
+  }
+
+  .shelf-row.has-tray .shelf-tray-inner {
     opacity: 1;
-    transform: translateY(0);
-    pointer-events: auto;
+    transform: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
     .shelf-box,
     .shelf-slot::after,
-    .shelf-info {
+    .shelf-tray,
+    .shelf-tray-inner {
       transition: none;
     }
   }

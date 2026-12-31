@@ -1,4 +1,4 @@
-import type { PageRef } from '@/types'
+import type { ImportBookType, PageRef } from '@/types'
 
 /**
  * Parser 进度回调，pct 取值 0-100。
@@ -17,6 +17,8 @@ export interface ParsedComicChapter {
   title: string
   imagePages: Blob[]
   imagePageNames: string[]
+  /** 流式落库时记录各页在全局解压顺序中的下标（用于按章重新分配页键） */
+  pageIndices?: number[]
 }
 
 /**
@@ -28,6 +30,12 @@ export interface ParsedComicBook extends ParsedBookBase {
   imagePages: Blob[]
   imagePageNames: string[]
   chapters?: ParsedComicChapter[]
+  /**
+   * 流式大文件导入：页面已在解析过程中逐页写入 pageRepo（imagePages 为空占位），
+   * 落库时无需再从内存保存；storedBookId 为已写入页面的书 id（可能是暂存 id）。
+   */
+  pagesStored?: boolean
+  storedBookId?: string
 }
 
 /**
@@ -70,6 +78,20 @@ export interface ParsedTextBook extends ParsedBookBase {
  */
 export type ParsedBook = ParsedComicBook | ParsedPdfBook | ParsedTextBook
 
+/** 流式页写入器：解析器每解出一页即交给持久层，避免整本页 Blob 同时驻留内存 */
+export interface PageSink {
+  write(pageIndex: number, blob: Blob): Promise<void> | void
+}
+
+export interface ParseOptions {
+  /** 用户声明的书籍类型（导入选项）：只影响可两读的格式（如 PDF）；缺省 auto 按内容识别 */
+  declaredType?: ImportBookType
+}
+
+export interface ParseStreamingOptions extends ParseOptions {
+  pageSink?: PageSink
+}
+
 /**
  * Book Parser 适配器接口。
  * 实现类负责：
@@ -86,8 +108,15 @@ export interface BookParser {
   canParse(input: { name: string }): boolean
 
   /** 一次性解析（适合小文件） */
-  parse(file: File, onProgress?: ParserProgressCallback): Promise<ParsedBook>
+  parse(file: File, onProgress?: ParserProgressCallback, options?: ParseOptions): Promise<ParsedBook>
 
   /** 可选：流式解析（适合 > 50MB 大文件） */
-  parseStreaming?(file: File, onProgress: ParserProgressCallback): Promise<ParsedBook>
+  parseStreaming?(
+    file: File,
+    onProgress: ParserProgressCallback,
+    options?: ParseStreamingOptions
+  ): Promise<ParsedBook>
+
+  /** 该 parser 的 parseStreaming 是否支持 pageSink 逐页落库 */
+  readonly supportsPageSink?: boolean
 }

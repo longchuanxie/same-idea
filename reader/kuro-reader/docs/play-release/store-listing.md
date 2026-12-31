@@ -92,7 +92,7 @@ No ads, no tracking, no accounts. Apart from servers and AI endpoints you config
 |---|---|---|
 | App icon | 512×512 PNG ≤1MB，全出血方形（勿透明/圆角） | ✅ `assets/icon-512.png`（由 docs/icon.svg 方角化渲染） |
 | Feature graphic | 1024×500 PNG/JPEG | ✅ `assets/feature-graphic.png` |
-| Phone screenshots | 至少 2 张，建议 4–8，边长 320–3840，PNG/JPEG | ⚠️ 复用 `docs/screenshots/demo-*.png` 13 张（建议发布前用 v1.38 界面重截：首页/书库/文本阅读+批注/漫画/摘抄墙/统计/知识库） |
+| Phone screenshots | 至少 2 张，建议 4–8，边长 320–3840，PNG/JPEG | ⚠️ 复用 `docs/screenshots/demo-*.png` 13 张（建议发布前用 v1.39 界面重截：首页/书库/文本阅读+批注/漫画/摘抄墙/统计/知识库） |
 | 7/10 寸平板截图 | 可选 | 暂缺，非阻断 |
 
 > 截图不得含「Beta」「测试」字样、不得引用设备品牌、不得有 Play 之外商店的按钮。

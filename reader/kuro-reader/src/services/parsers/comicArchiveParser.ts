@@ -4,15 +4,18 @@ import {
   parseImageFiles,
 } from '@/services/archiveParser'
 import type { PageRef } from '@/types'
-import {
-  splitByImageAspect,
-  splitComicChapters,
-  type ComicChapterDraft,
-} from '@/utils/comicChapterSplit'
+import type { ImageDimensions } from '@/utils/comicChapterSplit'
 import { isArchiveFile } from '@/utils/fileType'
 import { readBlobImageDimensions } from '@/utils/imageSize'
 
-import type { BookParser, ParsedBook, ParsedComicBook, ParsedComicChapter, ParserProgressCallback } from './types'
+import { detectComicChapters } from './comicChapters'
+import type {
+  BookParser,
+  ParsedBook,
+  ParsedComicBook,
+  ParserProgressCallback,
+  ParseStreamingOptions,
+} from './types'
 
 const PROGRESS_DURING_STREAM_CAP = 95
 const PROGRESS_COMPLETE = 100
@@ -30,6 +33,9 @@ const PROGRESS_CURVE_OFFSET = 2
  * 支持的扩展名通过 {@link isArchiveFile} 判定（.zip / .cbz / .rar / .cbr）。
  */
 export class ComicArchiveParser implements BookParser {
+  /** 支持 pageSink：大文件流式解析时逐页写入 pageRepo，避免整本页 Blob 同时驻留 */
+  readonly supportsPageSink = true
+
   canParse(input: { name: string }): boolean {
     return isArchiveFile(input.name)
   }
@@ -42,25 +48,54 @@ export class ComicArchiveParser implements BookParser {
   /**
    * 流式解析大文件。
    *
-   * 进度说明：由于底层 `parseArchiveFileStreaming` 的 `onPageExtracted` 回调
-   * 在流式过程中无法预知总页数（`totalPages` 仅在流式结束后返回），
-   * 本方法采用「伪单调进度」策略：
-   *   - 在 streaming 期间使用 `95 * (1 - 1/(2+pageIndex))` 渐近上限 95%；
-   *     第 1 页（pageIndex=0）约 48%，第 2 页约 63%，单调递增渐近 95%；
-   *   - 全部页面抽取完成后再 emit 一次 100%。
-   * 因此进度始终单调递增，但中段速率不严格对应真实剩余比例。
+   * 传入 `options.pageSink` 时走「边解压边落库」：每解出一页即写入持久层并立刻释放该页 Blob，
+   * 内存中只保留单批页数据（约十几 MB），避免整本页 Blob（大包可达数百 MB）超过 WebView
+   * 的 blob 配额导致写 IndexedDB 时抛 `Failed to write blobs (InvalidBlob)`。
+   *
+   * 进度说明：总页数已知时按 `95 * (已解页数/总页数)` 线性映射；未知（旧 mock/兼容路径）
+   * 退回渐近曲线；全部页面抽取完成后补发一次 100%。
    */
-  async parseStreaming(file: File, onProgress: ParserProgressCallback): Promise<ParsedBook> {
+  async parseStreaming(
+    file: File,
+    onProgress: ParserProgressCallback,
+    options?: ParseStreamingOptions
+  ): Promise<ParsedBook> {
+    const sink = options?.pageSink
     const pages: Blob[] = []
-    const streamResult = await parseArchiveFileStreaming(file, (pageIndex, blob) => {
-      pages.push(blob)
-      const pct = Math.min(
-        PROGRESS_DURING_STREAM_CAP,
-        Math.round(PROGRESS_DURING_STREAM_CAP * (1 - 1 / (PROGRESS_CURVE_OFFSET + pageIndex)))
-      )
-      onProgress(pct)
+    const sizes: (ImageDimensions | null)[] = []
+    let lastProgress = 0
+    // 单调递增钳制：总页数已知时按 (已解页数/总页数) 线性映射；未知（旧 mock/兼容路径）退回渐近曲线
+    const report = (raw: number) => {
+      const clamped = Math.max(lastProgress, Math.min(PROGRESS_DURING_STREAM_CAP, Math.round(raw)))
+      if (clamped > lastProgress) {
+        lastProgress = clamped
+        onProgress(clamped)
+      }
+    }
+    const streamResult = await parseArchiveFileStreaming(file, async (pageIndex, blob, totalPages) => {
+      if (sink) {
+        // 尺寸只需读图片头 256 字节：先算尺寸（章节识别用）再落库，随后即可释放该页 Blob
+        sizes[pageIndex] = await readBlobImageDimensions(blob)
+        await sink.write(pageIndex, blob)
+      } else {
+        pages.push(blob)
+      }
+      if (totalPages && totalPages > 0) {
+        report((PROGRESS_DURING_STREAM_CAP * (pageIndex + 1)) / totalPages)
+      } else {
+        report(PROGRESS_DURING_STREAM_CAP * (1 - 1 / (PROGRESS_CURVE_OFFSET + pageIndex)))
+      }
     })
     onProgress(PROGRESS_COMPLETE)
+    if (sink) {
+      return this.toStreamedParsedBook({
+        title: streamResult.title,
+        coverBlob: streamResult.coverBlob,
+        pageNames: streamResult.pageNames,
+        paths: streamResult.paths,
+        sizes,
+      })
+    }
     return this.toParsedBook({
       title: streamResult.title,
       coverBlob: streamResult.coverBlob,
@@ -102,32 +137,39 @@ export class ComicArchiveParser implements BookParser {
       coverBlob: archive.coverBlob,
       imagePages: archive.pages,
       imagePageNames: archive.pageNames,
-      chapters: await this.detectChapters(archive),
+      chapters: await detectComicChapters(archive),
       pageRefs,
     }
   }
 
-  /** 章节识别链：目录/文件名（纯逻辑）→ 条漫宽高比（需读图片头）。识别失败返回 undefined（单章） */
-  private async detectChapters(archive: {
-    pages: Blob[]
+  /** 流式落库模式的 ParsedComicBook：页已写入 pageRepo，仅保留元数据与章节映射 */
+  private async toStreamedParsedBook(archive: {
+    title: string
+    coverBlob: Blob | null
     pageNames: string[]
     paths: string[]
-  }): Promise<ParsedComicChapter[] | undefined> {
-    let drafts: ComicChapterDraft[] | null = splitComicChapters(archive.paths);
-
-    if (!drafts) {
-      // 前两层未命中：读图片头部尺寸做条漫检测（一图一话）
-      const sizes = await Promise.all(archive.pages.map((b) => readBlobImageDimensions(b)));
-      drafts = splitByImageAspect(archive.paths, sizes);
+    sizes: (ImageDimensions | null)[]
+  }): Promise<ParsedComicBook> {
+    if (archive.pageNames.length === 0 || archive.coverBlob === null) {
+      throw new Error('压缩包中未找到任何图片')
     }
-    if (!drafts || drafts.length < 2) return undefined;
-
-    const blobByPath = new Map(archive.paths.map((p, i) => [p, archive.pages[i]]));
-    const nameByPath = new Map(archive.paths.map((p, i) => [p, archive.pageNames[i]]));
-    return drafts.map((draft) => ({
-      title: draft.title,
-      imagePages: draft.paths.map((p) => blobByPath.get(p)!),
-      imagePageNames: draft.paths.map((p) => nameByPath.get(p)!),
-    }));
+    const pageRefs: PageRef[] = archive.pageNames.map((_, i) => ({
+      kind: 'image' as const,
+      index: i,
+    }))
+    return {
+      format: 'comic',
+      title: archive.title,
+      coverBlob: archive.coverBlob,
+      imagePages: [],
+      imagePageNames: archive.pageNames,
+      chapters: await detectComicChapters({
+        sizes: archive.sizes,
+        pageNames: archive.pageNames,
+        paths: archive.paths,
+      }),
+      pageRefs,
+      pagesStored: true,
+    }
   }
 }

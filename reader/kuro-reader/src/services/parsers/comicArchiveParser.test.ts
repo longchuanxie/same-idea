@@ -122,4 +122,96 @@ describe('ComicArchiveParser.parseStreaming via mock', () => {
     if (result.format !== 'comic') return
     expect(result.imagePages).toHaveLength(5)
   })
+
+  it('uses linear page-ratio progress when archive reports total pages', async () => {
+    const blobs = Array.from({ length: 5 }, (_, i) => new Blob([`p${i}`], { type: 'image/jpeg' }))
+
+    mockStream.mockImplementationOnce(async (_file, onPage) => {
+      for (let i = 0; i < blobs.length; i++) {
+        await onPage(i, blobs[i], blobs.length)
+      }
+      return {
+        title: 't',
+        coverBlob: blobs[0],
+        pageNames: ['0', '1', '2', '3', '4'],
+        paths: ['0', '1', '2', '3', '4'],
+        totalPages: 5,
+      }
+    })
+
+    const progress: number[] = []
+    const parser = new ComicArchiveParser()
+    await parser.parseStreaming(new File([], 'big.zip'), p => progress.push(p))
+
+    // 95 * (i+1)/5 → 19, 38, 57, 76, 95，结束补 100
+    expect(progress).toEqual([19, 38, 57, 76, 95, 100])
+  })
+})
+
+describe('ComicArchiveParser.parseStreaming pageSink 模式', () => {
+  it('逐页交给 sink，返回 pagesStored 且不保留 imagePages', async () => {
+    const blobs = Array.from({ length: 3 }, (_, i) => new Blob([`p${i}`], { type: 'image/jpeg' }))
+    mockStream.mockImplementationOnce(async (_file, onPage) => {
+      for (let i = 0; i < blobs.length; i++) {
+        await onPage(i, blobs[i], blobs.length)
+      }
+      return {
+        title: 't',
+        coverBlob: blobs[0],
+        pageNames: ['001.jpg', '002.jpg', '003.jpg'],
+        paths: ['001.jpg', '002.jpg', '003.jpg'],
+        totalPages: 3,
+      }
+    })
+
+    const written: { index: number; blob: Blob }[] = []
+    const parser = new ComicArchiveParser()
+    const result = await parser.parseStreaming(new File([], 'big.zip'), () => {}, {
+      pageSink: {
+        write: (index, blob) => {
+          written.push({ index, blob })
+        },
+      },
+    })
+
+    expect(result.format).toBe('comic')
+    if (result.format !== 'comic') return
+    expect(result.pagesStored).toBe(true)
+    expect(result.imagePages).toEqual([])
+    expect(result.coverBlob).toBe(blobs[0])
+    expect(result.imagePageNames).toEqual(['001.jpg', '002.jpg', '003.jpg'])
+    expect(written).toEqual(blobs.map((blob, index) => ({ index, blob })))
+    expect(result.chapters).toBeUndefined()
+  })
+
+  it('目录识别出多章时输出 pageIndices 供落库重排', async () => {
+    const paths = ['第1话/1.jpg', '第1话/2.jpg', '第2话/1.jpg', '第2话/2.jpg']
+    const blobs = paths.map((_, i) => new Blob([`p${i}`], { type: 'image/jpeg' }))
+    mockStream.mockImplementationOnce(async (_file, onPage) => {
+      for (let i = 0; i < blobs.length; i++) {
+        await onPage(i, blobs[i], blobs.length)
+      }
+      return {
+        title: 't',
+        coverBlob: blobs[0],
+        pageNames: paths.map((p) => p.split('/').pop()!),
+        paths,
+        totalPages: blobs.length,
+      }
+    })
+
+    const parser = new ComicArchiveParser()
+    const result = await parser.parseStreaming(new File([], 'big.zip'), () => {}, {
+      pageSink: { write: () => {} },
+    })
+
+    expect(result.format).toBe('comic')
+    if (result.format !== 'comic') return
+    expect(result.chapters?.map((c) => c.title)).toEqual(['第1话', '第2话'])
+    expect(result.chapters?.map((c) => c.pageIndices)).toEqual([
+      [0, 1],
+      [2, 3],
+    ])
+    expect(result.chapters?.every((c) => c.imagePages.length === 0)).toBe(true)
+  })
 })

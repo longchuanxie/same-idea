@@ -1,3 +1,5 @@
+import type { ImportBookType } from '@/types'
+
 export const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.jpg',
   '.jpeg',
@@ -77,6 +79,30 @@ export function isSupportedBookFile(name: string): boolean {
     isDocxFile(name) ||
     MOBI_EXTENSIONS.has(getFileExtension(name))
   )
+}
+
+/** 声明「漫画」时可接受的源文件：压缩包 / 散图 / PDF / EPUB（强制走漫画图片页管线） */
+export function isComicImportSource(name: string): boolean {
+  return isArchiveFile(name) || isImageFile(name) || isPdfFile(name) || isEpubFile(name)
+}
+
+/** 声明「文本」时可接受的源文件：文本家族 + PDF（按 PDF 文档导入，保留文字层） */
+export function isTextImportSource(name: string): boolean {
+  return (
+    isPdfFile(name) ||
+    isTextFile(name) ||
+    isMarkdownFile(name) ||
+    isEpubFile(name) ||
+    isFb2File(name) ||
+    isDocxFile(name) ||
+    MOBI_EXTENSIONS.has(getFileExtension(name))
+  )
+}
+
+/** 文件是否与用户声明的书籍类型相容（auto 恒真；PDF / EPUB 两种类型都可导入） */
+export function matchesDeclaredBookType(name: string, declared: ImportBookType): boolean {
+  if (declared === 'auto') return true
+  return declared === 'comic' ? isComicImportSource(name) : isTextImportSource(name)
 }
 
 /**

@@ -10,6 +10,7 @@ const BYTES_PER_MB = BYTES_PER_KB * BYTES_PER_KB;
 const ARCHIVE_TIMEOUT_BASE = 30000;
 const ARCHIVE_TIMEOUT_PER_MB = 200;
 const MAX_EXTRACT_SIZE = APP_CONFIG.maxFileSize;
+const ARCHIVE_PARSE_ERROR = '压缩包解析失败，请确保文件格式正确';
 
 function getFileExtension(name: string): string {
   const dot = name.lastIndexOf('.');
@@ -99,18 +100,6 @@ async function extractWithJSZip(file: File): Promise<Record<string, Blob>> {
   return result;
 }
 
-async function* extractWithJSZipStreaming(file: File): AsyncGenerator<ArchiveEntry, void, unknown> {
-  const JSZip = (await import('jszip')).default;
-  const zip = await JSZip.loadAsync(file);
-
-  for (const [path, zipEntry] of Object.entries(zip.files)) {
-    if (!zipEntry.dir) {
-      const blob = await zipEntry.async('blob');
-      yield { path, blob };
-    }
-  }
-}
-
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('timeout')), ms);
@@ -131,6 +120,18 @@ function shouldUseJSZipFirst(fileName: string): boolean {
   const ext = getFileExtension(fileName);
   return ext === '.zip' || ext === '.cbz';
 }
+function initArchiveWorker(): void {
+  Archive.init({
+    workerUrl: new URL('libarchive.js/dist/worker-bundle.js', import.meta.url).href,
+  });
+}
+
+async function openWithLibarchive(file: File, timeout: number): Promise<Record<string, Blob>> {
+  initArchiveWorker();
+  const archive = await withTimeout(Archive.open(file), timeout);
+  const files = await withTimeout(archive.extractFiles(), timeout);
+  return flattenArchiveFiles(files as Record<string, unknown>);
+}
 
 export async function parseArchiveFile(file: File): Promise<ParsedArchive> {
   checkFileSize(file);
@@ -143,26 +144,16 @@ export async function parseArchiveFile(file: File): Promise<ParsedArchive> {
       extracted = await withTimeout(extractWithJSZip(file), timeout);
     } catch {
       try {
-        Archive.init({
-          workerUrl: new URL('libarchive.js/dist/worker-bundle.js', import.meta.url).href,
-        });
-        const archive = await Archive.open(file);
-        const files = await archive.extractFiles();
-        extracted = flattenArchiveFiles(files as Record<string, unknown>);
+        extracted = await openWithLibarchive(file, timeout);
       } catch {
-        throw new Error('压缩包解析失败，请确保文件格式正确');
+        throw new Error(ARCHIVE_PARSE_ERROR);
       }
     }
   } else {
     try {
-      Archive.init({
-        workerUrl: new URL('libarchive.js/dist/worker-bundle.js', import.meta.url).href,
-      });
-      const archive = await withTimeout(Archive.open(file), timeout);
-      const files = await withTimeout(archive.extractFiles(), timeout);
-      extracted = flattenArchiveFiles(files as Record<string, unknown>);
+      extracted = await openWithLibarchive(file, timeout);
     } catch {
-      throw new Error('压缩包解析失败，请确保文件格式正确');
+      throw new Error(ARCHIVE_PARSE_ERROR);
     }
   }
 
@@ -194,79 +185,94 @@ export async function parseArchiveFile(file: File): Promise<ParsedArchive> {
   return { title, coverBlob, pages, pageNames, paths: sortedPaths };
 }
 
+type StreamingPageCallback = (pageIndex: number, blob: Blob, totalPages?: number) => Promise<void> | void;
+
+/**
+ * JSZip 分支的流式解析：先按路径排序（只读条目表，不解压），再逐页解压并立即回调。
+ * 返回 null 表示尚未回调过任何页就失败——调用方可安全回退 libarchive 重来。
+ * 已回调过页面后再失败抛解析错误：调用方已累计半份页列表，不能回退重复回调。
+ */
+async function tryStreamWithJSZip(
+  file: File,
+  timeout: number,
+  onPageExtracted: StreamingPageCallback
+): Promise<StreamingArchiveResult | null> {
+  let emitted = 0;
+  try {
+    const JSZip = (await import('jszip')).default;
+    const zip = await withTimeout(JSZip.loadAsync(file), timeout);
+    const sortedPaths = Object.keys(zip.files)
+      .filter((path) => !zip.files[path].dir && isImageFile(path))
+      .sort(naturalCompare);
+    const totalPages = sortedPaths.length;
+    const pageNames: string[] = [];
+    let coverBlob: Blob | null = null;
+
+    for (let i = 0; i < sortedPaths.length; i++) {
+      const path = sortedPaths[i];
+      const blob = await zip.files[path].async('blob');
+      pageNames.push(path.split('/').pop() ?? path);
+      if (i === 0) coverBlob = blob;
+      emitted += 1;
+      await onPageExtracted(i, blob, totalPages);
+    }
+
+    return {
+      title: extractTitleFromFileName(file.name),
+      coverBlob,
+      pageNames,
+      paths: sortedPaths,
+      totalPages,
+    };
+  } catch {
+    if (emitted > 0) throw new Error(ARCHIVE_PARSE_ERROR);
+    return null;
+  }
+}
+
+/** libarchive 产物按完整路径自然排序后逐页回调（blob 已在内存，回调异步让出渲染机会） */
+async function emitSortedArchive(
+  fileName: string,
+  extracted: Record<string, Blob>,
+  onPageExtracted: StreamingPageCallback
+): Promise<StreamingArchiveResult> {
+  const sortedPaths = Object.keys(extracted).filter(isImageFile).sort(naturalCompare);
+  const totalPages = sortedPaths.length;
+  const pageNames: string[] = [];
+  let coverBlob: Blob | null = null;
+
+  for (let i = 0; i < sortedPaths.length; i++) {
+    const path = sortedPaths[i];
+    const blob = extracted[path];
+    pageNames.push(path.split('/').pop() ?? path);
+    if (i === 0) coverBlob = blob;
+    await onPageExtracted(i, blob, totalPages);
+  }
+
+  return { title: extractTitleFromFileName(fileName), coverBlob, pageNames, paths: sortedPaths, totalPages };
+}
+
 export async function parseArchiveFileStreaming(
   file: File,
-  onPageExtracted: (pageIndex: number, blob: Blob) => Promise<void> | void
+  onPageExtracted: StreamingPageCallback
 ): Promise<StreamingArchiveResult> {
   checkFileSize(file);
 
   const timeout = getArchiveTimeout(file.size);
-  const imageEntries: { path: string; blob: Blob }[] = [];
 
   if (shouldUseJSZipFirst(file.name)) {
-    try {
-      const generator = extractWithJSZipStreaming(file);
-      for await (const entry of generator) {
-        if (isImageFile(entry.path)) {
-          imageEntries.push(entry);
-        }
-      }
-    } catch {
-      try {
-        Archive.init({
-          workerUrl: new URL('libarchive.js/dist/worker-bundle.js', import.meta.url).href,
-        });
-        const archive = await Archive.open(file);
-        const files = await archive.extractFiles();
-        const extracted = flattenArchiveFiles(files as Record<string, unknown>);
-        for (const [path, blob] of Object.entries(extracted)) {
-          if (isImageFile(path)) {
-            imageEntries.push({ path, blob });
-          }
-        }
-      } catch {
-        throw new Error('压缩包解析失败，请确保文件格式正确');
-      }
-    }
-  } else {
-    try {
-      Archive.init({
-        workerUrl: new URL('libarchive.js/dist/worker-bundle.js', import.meta.url).href,
-      });
-      const archive = await withTimeout(Archive.open(file), timeout);
-      const files = await withTimeout(archive.extractFiles(), timeout);
-      const extracted = flattenArchiveFiles(files as Record<string, unknown>);
-      for (const [path, blob] of Object.entries(extracted)) {
-        if (isImageFile(path)) {
-          imageEntries.push({ path, blob });
-        }
-      }
-    } catch {
-      throw new Error('压缩包解析失败，请确保文件格式正确');
-    }
+    const jsZipResult = await tryStreamWithJSZip(file, timeout, onPageExtracted);
+    if (jsZipResult) return jsZipResult;
   }
 
-  const sortedEntries = [...imageEntries].sort((a, b) => naturalCompare(a.path, b.path));
-
-  const pageNames: string[] = [];
-  const paths: string[] = [];
-  let coverBlob: Blob | null = null;
-
-  for (let i = 0; i < sortedEntries.length; i++) {
-    const entry = sortedEntries[i];
-    pageNames.push(entry.path.split('/').pop() ?? entry.path);
-    paths.push(entry.path);
-    if (i === 0) {
-      coverBlob = entry.blob;
-    }
-    await onPageExtracted(i, entry.blob);
+  let extracted: Record<string, Blob>;
+  try {
+    extracted = await openWithLibarchive(file, timeout);
+  } catch {
+    throw new Error(ARCHIVE_PARSE_ERROR);
   }
-
-  const title = extractTitleFromFileName(file.name);
-
-  return { title, coverBlob, pageNames, paths, totalPages: sortedEntries.length };
+  return emitSortedArchive(file.name, extracted, onPageExtracted);
 }
-
 function flattenArchiveFiles(
   obj: Record<string, unknown>,
   prefix: string = ''

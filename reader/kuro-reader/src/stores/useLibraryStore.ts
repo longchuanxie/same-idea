@@ -10,11 +10,11 @@ import {
 } from '@/services/contentSanitizer';
 import { getParserForFile } from '@/services/parsers';
 import { ComicArchiveParser } from '@/services/parsers/comicArchiveParser';
-import type { ParsedBook } from '@/services/parsers/types';
+import type { ParsedBook, ParsedComicBook, PageSink } from '@/services/parsers/types';
 import { bookFileRepo } from '@/services/storage/bookFileRepo';
 import { bookRepo } from '@/services/storage/bookRepo';
 import { knowledgeRepo } from '@/services/storage/knowledgeRepo';
-import { pageRepo } from '@/services/storage/pageRepo';
+import { pageRepo, PAGE_SAVE_BATCH_SIZE } from '@/services/storage/pageRepo';
 import { progressRepo } from '@/services/storage/progressRepo';
 import { subLibraryRepo } from '@/services/storage/subLibraryRepo';
 import { tagRepo } from '@/services/storage/tagRepo';
@@ -22,10 +22,11 @@ import { textChapterCacheRepo } from '@/services/storage/textChapterCacheRepo';
 import { recordUsageSignal } from '@/services/telemetry/usageSignals';
 import { buildTextChapters, warmTextChapterCache } from '@/services/textContent';
 import { useAppStore } from '@/stores/useAppStore';
-import type { Book, Chapter, ReadingProgress, SubLibrary, Tag } from '@/types';
+import type { Book, Chapter, ImportBookType, ReadingProgress, SubLibrary, Tag } from '@/types';
 import { deriveMergedBookTitle, extractArchiveChapterInfo } from '@/utils/comicChapterSplit';
 import { deriveBookId, sha256Hex } from '@/utils/contentHash';
 import { extractTitleFromFileName } from '@/utils/extractTitle';
+import { matchesDeclaredBookType } from '@/utils/fileType';
 import { extractSpineColorFromBlob } from '@/utils/spineAppearance';
 
 /** 替换确认弹窗的对照数据：书架现存 vs 新文件 */
@@ -151,8 +152,15 @@ const PERCENT_MULTIPLIER = 100;
 /** 导入归属选项：从特藏室发起导入时指定 subLibraryId，新书直接归入该特藏室 */
 export interface ImportOptions {
   subLibraryId?: string;
+  /** 用户声明的本次导入书籍类型（auto/缺省 = 按内容自动识别；comic/text 强制按声明类型导入） */
+  declaredType?: ImportBookType;
   /** 撞书处理：confirm=文本追更弹替换确认（默认）；skip=撞书静默返回 null 不弹窗（批量导入逐本循环用，避免弹窗打断批次） */
   onCollision?: 'confirm' | 'skip';
+}
+
+/** 声明类型与源文件格式不相容时的统一报错（提示两条出路：切换类型 / 改自动识别） */
+function declaredTypeMismatchError(name: string): string {
+  return t('「{{name}}」与所选书籍类型不匹配，请切换书籍类型或选择「自动识别」', { name });
 }
 
 /** 部分成功警示文案：整体导入成功但存在被跳过/解析失败的文件时非空 */
@@ -243,6 +251,91 @@ function uniqueImportTitle(base: string, books: Book[]): string {
   }
 }
 
+/** 流式页写入器：攒够单批页数再落库，内存中不积压整本页 Blob（避开 WebView blob 配额） */
+interface BufferedPageSink extends PageSink {
+  flush: () => Promise<void>;
+}
+
+function createBufferedPageSink(bookId: string, chapterId: string): BufferedPageSink {
+  let buffer: Blob[] = [];
+  let bufferStart = 0;
+  const flush = async () => {
+    if (buffer.length === 0) return;
+    const batch = buffer;
+    const start = bufferStart;
+    buffer = [];
+    await pageRepo.savePagesFrom(bookId, chapterId, start, batch);
+  };
+  return {
+    async write(pageIndex, blob) {
+      if (buffer.length === 0) bufferStart = pageIndex;
+      buffer.push(blob);
+      if (buffer.length >= PAGE_SAVE_BATCH_SIZE) await flush();
+    },
+    flush,
+  };
+}
+
+/** 章节页序下标：流式章节携带 pageIndices；缺失时按各章页数连续推演 */
+function resolveChapterPageIndices(parsed: ParsedComicBook): number[][] {
+  if (!parsed.chapters || parsed.chapters.length === 0) return [];
+  let offset = 0;
+  return parsed.chapters.map((chapter) => {
+    const length = chapter.imagePageNames.length;
+    const indices = chapter.pageIndices;
+    const resolved =
+      indices && indices.length === length
+        ? indices
+        : Array.from({ length }, (_, i) => offset + i);
+    offset += length;
+    return resolved;
+  });
+}
+
+/** 直写最终书的流式页重排：多章时把全局页键重排到各章局部键（单章无需处理） */
+async function finalizeStreamedChapterLayout(bookId: string, parsed: ParsedComicBook): Promise<void> {
+  if (!parsed.chapters || parsed.chapters.length < 2) return;
+  const chapterIndices = resolveChapterPageIndices(parsed);
+  const first = chapterIndices[0] ?? [];
+  const identity = first.length > 0 && first.every((index, i) => index === i);
+  if (!identity) {
+    // 首章不在全局自然序起始位置：先把全部页搬到临时章命名空间，避免覆盖尚未搬走的源页
+    const allIndices = Array.from({ length: parsed.imagePageNames.length }, (_, i) => i);
+    await pageRepo.movePagesByIndices(bookId, `${bookId}-ch1`, bookId, `${bookId}__migrate`, allIndices);
+  }
+  for (let ci = 0; ci < chapterIndices.length; ci++) {
+    if (ci === 0 && identity) continue;
+    const indices = chapterIndices[ci];
+    if (indices.length === 0) continue;
+    const sourceChapterId = identity ? `${bookId}-ch1` : `${bookId}__migrate`;
+    await pageRepo.movePagesByIndices(bookId, sourceChapterId, bookId, `${bookId}-ch${ci + 1}`, indices);
+  }
+}
+
+/** 把暂存书的流式页归位到目标书（按章节映射到局部键并删暂存源键） */
+async function adoptStreamedPages(parsed: ParsedComicBook, targetBookId: string): Promise<void> {
+  const sourceBookId = parsed.storedBookId;
+  if (!sourceBookId || sourceBookId === targetBookId) return;
+  const sourceChapterId = `${sourceBookId}-ch1`;
+  if (parsed.chapters && parsed.chapters.length > 0) {
+    const chapterIndices = resolveChapterPageIndices(parsed);
+    for (let ci = 0; ci < chapterIndices.length; ci++) {
+      const indices = chapterIndices[ci];
+      if (indices.length === 0) continue;
+      await pageRepo.movePagesByIndices(
+        sourceBookId,
+        sourceChapterId,
+        targetBookId,
+        `${targetBookId}-ch${ci + 1}`,
+        indices
+      );
+    }
+    return;
+  }
+  const indices = Array.from({ length: parsed.imagePageNames.length }, (_, i) => i);
+  await pageRepo.movePagesByIndices(sourceBookId, sourceChapterId, targetBookId, `${targetBookId}-ch1`, indices);
+}
+
 /** 替换确认挂起期间的载荷（含大体积解析产物，不入 zustand 状态避免无谓订阅） */
 let pendingReplacePayload: { parsed: ParsedBook; file: File; opts?: ImportOptions; contentMatch?: boolean; contentHash?: string } | null = null;
 
@@ -274,7 +367,14 @@ async function persistParsedAsNewBook(
   const spineColor = await extractSpineColorFromBlob(parsed.coverBlob);
 
   if (parsed.format === 'comic') {
-    if (parsed.chapters && parsed.chapters.length > 0) {
+    if (parsed.pagesStored) {
+      // 流式导入：页已在解析期落库，这里只做暂存归位或最终布局重排
+      if (parsed.storedBookId && parsed.storedBookId !== bookId) {
+        await adoptStreamedPages(parsed, bookId);
+      } else {
+        await finalizeStreamedChapterLayout(bookId, parsed);
+      }
+    } else if (parsed.chapters && parsed.chapters.length > 0) {
       for (let i = 0; i < parsed.chapters.length; i++) {
         await pageRepo.saveAllPages(bookId, `${bookId}-ch${i + 1}`, parsed.chapters[i].imagePages);
       }
@@ -486,6 +586,10 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       return null;
     }
     set({ isImporting: true, importProgress: 0, error: null, importWarning: null });
+    // 流式逐页落库清理钩子：解析开始前就确定页写到哪个 bookId（无同内容旧书 → 直接写最终 id；
+    // 命中同内容旧书 → 写到暂存 id，等替换确认裁定后再归位/丢弃）
+    let streamedPageBookId: string | null = null;
+    let streamedPagesHandedOff = false;
     try {
       set({ importProgress: 10 });
 
@@ -533,23 +637,59 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
         return null;
       }
 
+      // 用户声明的书籍类型：与源格式不相容（如声明漫画却选 TXT）直接拒绝，可两读格式（PDF）交给 parser 按声明分流
+      const declaredType: ImportBookType = opts?.declaredType ?? 'auto';
+      if (!matchesDeclaredBookType(file.name, declaredType)) {
+        set({
+          error: declaredTypeMismatchError(file.name),
+          isImporting: false,
+          importProgress: 0,
+        });
+        return null;
+      }
+      const parseOptions = declaredType === 'auto' ? undefined : { declaredType };
+
       set({ importProgress: IMPORT_PROGRESS_PARSING_BASE });
 
       const useStreaming = file.size > STREAMING_THRESHOLD_MB * BYTES_PER_MB;
+      const reportProgress = (pct: number) => {
+        set({ importProgress: IMPORT_PROGRESS_PARSING_BASE + Math.round(pct * IMPORT_PROGRESS_PARSING_SPAN) });
+      };
 
       let parsed: ParsedBook;
 
       if (useStreaming && parser.parseStreaming) {
-        parsed = await parser.parseStreaming(file, (pct) => {
-          set({ importProgress: IMPORT_PROGRESS_PARSING_BASE + Math.round(pct * IMPORT_PROGRESS_PARSING_SPAN) });
-        });
+        if (parser.supportsPageSink) {
+          const targetBookId = contentMatchBook
+            ? `__staging-${Date.now()}-${Math.random().toString(RANDOM_ID_RADIX).substring(RANDOM_ID_SUBSTRING_START, RANDOM_ID_SUBSTRING_LENGTH)}`
+            : deriveBookId(contentHash);
+          streamedPageBookId = targetBookId;
+          const pageSink = createBufferedPageSink(targetBookId, `${targetBookId}-ch1`);
+          try {
+            parsed = await parser.parseStreaming(file, reportProgress, { pageSink, ...(parseOptions ?? {}) });
+            await pageSink.flush();
+          } catch (e) {
+            await pageRepo.deleteAllPages(targetBookId).catch(() => {});
+            throw e;
+          }
+          if (parsed.format === 'comic' && parsed.pagesStored && !parsed.storedBookId) {
+            parsed = { ...parsed, storedBookId: targetBookId };
+          }
+        } else {
+          parsed = await parser.parseStreaming(file, reportProgress, parseOptions);
+        }
       } else {
-        parsed = await parser.parse(file, (pct) => {
-          set({ importProgress: IMPORT_PROGRESS_PARSING_BASE + Math.round(pct * IMPORT_PROGRESS_PARSING_SPAN) });
-        });
+        parsed = await parser.parse(file, reportProgress, parseOptions);
       }
 
       set({ importProgress: 60 });
+
+      // 解析后错误分支需要丢弃「直接写入最终 id」的流式页（暂存页由替换确认流程掌管）
+      const discardFreshStreamedPages = async () => {
+        if (parsed.format === 'comic' && parsed.pagesStored && !contentMatchBook && parsed.storedBookId) {
+          await pageRepo.deleteAllPages(parsed.storedBookId).catch(() => {});
+        }
+      };
 
       // 解析后再查碰撞：内容指纹命中优先（同一本书的重导），真实标题（EPUB/MD 内置标题）
       // 次之，文件名标题兜底
@@ -560,6 +700,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       if (collisionBook) {
         // 批量导入模式：撞书计跳过，不弹替换确认打断批次
         if (opts?.onCollision === 'skip') {
+          await discardFreshStreamedPages();
           set({
             error: t('「{{title}}」已存在于书架中', { title: collisionBook.title }),
             isImporting: false,
@@ -569,6 +710,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
         }
         // 内容指纹命中 = 同一本书重导，任何格式都进替换确认；标题命中仍仅文本追更放行
         if (!contentMatchBook && (parsed.format !== 'text' || !isTextReplaceCandidate(collisionBook, file))) {
+          await discardFreshStreamedPages();
           set({
             error: t('「{{title}}」已存在于书架中', { title: collisionBook.title }),
             isImporting: false,
@@ -578,6 +720,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
         }
         // 同书换新文件：导入暂停，弹「替换内容 / 保留两本 / 取消」确认（进度/标签/收藏全保留）
         pendingReplacePayload = { parsed, file, opts: opts ?? undefined, contentMatch: Boolean(contentMatchBook), contentHash };
+        streamedPagesHandedOff = true;
         set({
           pendingReplace: {
             existingBookId: collisionBook.id,
@@ -595,8 +738,19 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
         return null;
       }
 
-      return await persistParsedAsNewBook(parsed, opts, { setState: set, getState: get }, undefined, contentHash);
+      try {
+        return await persistParsedAsNewBook(parsed, opts, { setState: set, getState: get }, undefined, contentHash);
+      } catch (e) {
+        // 新书落库失败：书目记录未生成，清掉本次直写最终 id 的流式页
+        if (parsed.format === 'comic' && parsed.pagesStored && parsed.storedBookId === deriveBookId(contentHash)) {
+          await pageRepo.deleteAllPages(parsed.storedBookId).catch(() => {});
+        }
+        throw e;
+      }
     } catch (e) {
+      if (streamedPageBookId && !streamedPagesHandedOff) {
+        await pageRepo.deleteAllPages(streamedPageBookId).catch(() => {});
+      }
       set({ error: (e as Error).message, isImporting: false, importProgress: 0 });
       return null;
     }
@@ -612,6 +766,14 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
     pendingReplacePayload = null;
 
     if (decision === 'cancel') {
+      if (
+        payload.parsed.format === 'comic' &&
+        payload.parsed.pagesStored &&
+        payload.parsed.storedBookId &&
+        payload.parsed.storedBookId !== pending.existingBookId
+      ) {
+        await pageRepo.deleteAllPages(payload.parsed.storedBookId).catch(() => {});
+      }
       set({ pendingReplace: null, isImporting: false, importProgress: 0 });
       return null;
     }
@@ -657,7 +819,13 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       // ——预热写只在导入/开书瞬间发出，替换隔着数秒的人机确认
       await textChapterCacheRepo.delete(existing.id);
       if (payload.parsed.format === 'comic') {
-        if (payload.parsed.chapters && payload.parsed.chapters.length > 0) {
+        if (payload.parsed.pagesStored) {
+          if (payload.parsed.storedBookId && payload.parsed.storedBookId !== existing.id) {
+            await adoptStreamedPages(payload.parsed, existing.id);
+          } else if (payload.parsed.storedBookId === existing.id) {
+            await finalizeStreamedChapterLayout(existing.id, payload.parsed);
+          }
+        } else if (payload.parsed.chapters && payload.parsed.chapters.length > 0) {
           for (let i = 0; i < payload.parsed.chapters.length; i++) {
             await pageRepo.saveAllPages(existing.id, `${existing.id}-ch${i + 1}`, payload.parsed.chapters[i].imagePages);
           }
@@ -738,6 +906,11 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       set({ error: t('已有导入正在进行中，请等待完成后再导入') });
       return null;
     }
+    // 文件夹导入只收图片（漫画管线）：声明文本时直接拒绝，避免静默按漫画入库
+    if (opts?.declaredType === 'text') {
+      set({ error: declaredTypeMismatchError(files[0]?.name ?? folderName), isImporting: false, importProgress: 0 });
+      return null;
+    }
     set({ isImporting: true, importProgress: 0, error: null, importWarning: null });
     try {
       set({ importProgress: IMPORT_PROGRESS_PARSING_BASE });
@@ -805,6 +978,13 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       set({ error: t('已有导入正在进行中，请等待完成后再导入') });
       return null;
     }
+    // 合并成一书只支持漫画来源（压缩包 / 声明漫画的 EPUB）：声明文本时直接拒绝
+    if (opts?.declaredType === 'text') {
+      set({ error: declaredTypeMismatchError(files[0]?.name ?? fallbackTitle), isImporting: false, importProgress: 0 });
+      return null;
+    }
+    const declaredType: ImportBookType = opts?.declaredType ?? 'auto';
+    const parseOptions = declaredType === 'auto' ? undefined : { declaredType };
     set({ isImporting: true, importProgress: 0, error: null, importWarning: null });
     try {
       // 按文件名中的章节序号排序（无序号的排最后）
@@ -831,7 +1011,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
           continue;
         }
         try {
-          const parsed = await parser.parse(sorted[i].file);
+          const parsed = await parser.parse(sorted[i].file, undefined, parseOptions);
           // 合并仅支持图片型档案（文本类原始文件存储模型为单文件一书）
           if (parsed.format !== 'comic') {
             unsupportedFiles.push(sorted[i].file.name);
@@ -964,6 +1144,8 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
 
       // 获取现有书籍标题用于去重
       const existingTitles = new Set(get().books.map(b => b.title));
+      const declaredType: ImportBookType = opts?.declaredType ?? 'auto';
+      const parseOptions = declaredType === 'auto' ? undefined : { declaredType };
 
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
@@ -974,6 +1156,11 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
         });
 
         try {
+          // 声明类型与源格式不相容（如声明漫画却选了 TXT）：本文件跳过并计入失败清单
+          if (!matchesDeclaredBookType(file.name, declaredType)) {
+            failedFiles.push(file.name);
+            continue;
+          }
           // 检查文件名提取标题是否已存在
           const title = extractTitleFromFileName(file.name);
           if (existingTitles.has(title)) {
@@ -996,9 +1183,9 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
           let parsed: ParsedBook;
 
           if (useStreaming && parser.parseStreaming) {
-            parsed = await parser.parseStreaming(file, () => {});
+            parsed = await parser.parseStreaming(file, () => {}, parseOptions);
           } else {
-            parsed = await parser.parse(file);
+            parsed = await parser.parse(file, () => {}, parseOptions);
           }
 
           // Skip if no content
@@ -1037,9 +1224,12 @@ export const useLibraryStore = create<LibraryState>()((set, get) => ({
       }
 
       if (importedBookIds.length === 0) {
+        const allMismatched = declaredType !== 'auto' && files.length > 0 && files.every((f) => !matchesDeclaredBookType(f.name, declaredType));
         const msg = skippedDuplicates.length > 0
           ? t('所有文件均已存在（跳过了 {{length}} 个重复文件）', { length: skippedDuplicates.length })
-          : t('所有压缩包解析失败');
+          : allMismatched
+            ? declaredTypeMismatchError(files[0].name)
+            : t('所有压缩包解析失败');
         set({
           error: msg,
           isImporting: false,

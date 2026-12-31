@@ -107,7 +107,12 @@ const MarkdownImage: FC<MarkdownImageProps> = ({ span, measurementMode, paginate
         blockLevel ? 'mx-auto block' : caption ? 'block' : 'inline-block align-middle'
       )}
       onLoad={() => window.dispatchEvent(new Event('markdown-media-load'))}
-      onError={() => setFailed(true)}
+      onError={() => {
+        // 失败同样改变块高度（占位图 → 失败提示条）：不广播的话，超时后按占位高度
+        // 排好的页永远等不到重排，页底文字一直被裁
+        setFailed(true)
+        window.dispatchEvent(new Event('markdown-media-load'))
+      }}
       onClick={(event) => {
         event.stopPropagation()
         onZoom?.(source, alt)

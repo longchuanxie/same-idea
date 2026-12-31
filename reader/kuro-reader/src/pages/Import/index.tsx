@@ -9,7 +9,8 @@ import { COPY } from '@/constants/copy';
 import { ROUTES, bookDetailPath, customCloudPath, readerPathForBook, subLibraryPath } from '@/constants/routes';
 import { t } from "@/i18n";
 import { FilePicker } from '@/plugins/FilePickerPlugin';
-import { useLibraryStore } from '@/stores/useLibraryStore';
+import { type ImportOptions, useLibraryStore } from '@/stores/useLibraryStore';
+import type { ImportBookType } from '@/types';
 import { sanitizeFileName } from '@/utils/annotationExport';
 import { isNativePlatform } from '@/utils/capacitor';
 import { extractArchiveChapterInfo } from '@/utils/comicChapterSplit';
@@ -34,6 +35,10 @@ async function pathToFile(path: string, name: string, mimeType: string): Promise
         accessiblePath = Capacitor.convertFileSrc(path);
     }
     const response = await fetch(accessiblePath);
+    // 404 等错误响应的 body 为空，不校验会静默产出 0 字节 File 并进入解析
+    if (!response.ok) {
+        throw new Error(`读取文件失败: HTTP ${response.status}`);
+    }
     const blob = await response.blob();
     return new File([blob], name, { type: mimeType });
 }
@@ -60,7 +65,16 @@ export const ImportPage: React.FC = () => {
     };
     const targetSubLibraryId = importTarget.targetSubLibraryId;
     const targetSubLibraryName = importTarget.targetSubLibraryName ?? '';
-    const importOpts = useMemo(() => (targetSubLibraryId ? { subLibraryId: targetSubLibraryId } : undefined), [targetSubLibraryId]);
+    // 本次导入的书籍类型声明：auto=按内容识别；comic/text=用户明确指定（PDF 等可两读格式由此决定走漫画还是文档管线）
+    const [importBookType, setImportBookType] = useState<ImportBookType>('auto');
+    const importOpts = useMemo<ImportOptions | undefined>(() => {
+        const opts: ImportOptions = {};
+        if (targetSubLibraryId)
+            opts.subLibraryId = targetSubLibraryId;
+        if (importBookType !== 'auto')
+            opts.declaredType = importBookType;
+        return Object.keys(opts).length > 0 ? opts : undefined;
+    }, [targetSubLibraryId, importBookType]);
     const [importResult, setImportResult] = useState<{
         type: 'book' | 'sublibrary';
         title: string;
@@ -452,6 +466,26 @@ export const ImportPage: React.FC = () => {
           <div className="flex items-center gap-3 border-b border-outline-variant pb-4">
             <span className="material-symbols-outlined text-primary">folder</span>
             <h3 className="font-display text-headline-md text-primary">{t('本地导入')}</h3>
+          </div>
+          <div className="flex flex-col gap-3">
+            <p id="import-book-type-label" className="font-label text-label-sm text-on-surface-variant block">{t('书籍类型')}</p>
+            <div role="group" aria-labelledby="import-book-type-label" className="grid grid-cols-3 gap-2">
+              {([
+                { value: 'auto' as const, label: t('自动识别') },
+                { value: 'comic' as const, label: t('漫画') },
+                { value: 'text' as const, label: t('文本书籍') },
+              ]).map((option) => (<button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={importBookType === option.value}
+                  onClick={() => setImportBookType(option.value)}
+                  disabled={isImporting}
+                  className={`py-2 px-3 rounded-card border font-label text-label-md transition-colors disabled:opacity-50 ${importBookType === option.value ? 'option-active' : 'option'}`}
+                >{option.label}</button>))}
+            </div>
+            <p className="font-label text-label-sm text-on-surface-variant normal-case tracking-normal">
+              {t('PDF、EPUB 等格式仅凭扩展名难分漫画与文本：可在此声明本次导入的类型，「自动识别」按内容判断')}
+            </p>
           </div>
           <div className="flex flex-col gap-4">
             <button className="btn-seal w-full py-3 px-4" onClick={handleNativeFilePick} disabled={isImporting}>

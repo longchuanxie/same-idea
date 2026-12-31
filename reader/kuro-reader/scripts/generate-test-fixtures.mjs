@@ -112,6 +112,71 @@ function buildMinimalPdf(pageCount) {
   return Buffer.from(out, 'latin1');
 }
 
+/**
+ * 手工构造带内容流的 PDF（xref 偏移按字节计算）。
+ * objects[i] 为字符串（普通对象）或 { dict, stream }（流对象，stream 为 latin1 串）。
+ */
+function buildPdfWithObjects(objects) {
+  let out = '%PDF-1.4\n';
+  const offsets = [];
+  for (let i = 1; i < objects.length; i++) {
+    offsets[i] = out.length;
+    const obj = objects[i];
+    if (typeof obj === 'string') {
+      out += `${i} 0 obj\n${obj}\nendobj\n`;
+    } else {
+      // /Length 必须落在字典内部：dict 形如 <<...>>，剥掉外层尖括号后补上再闭合
+      const dictBody = obj.dict.replace(/^<</, '').replace(/>>$/, '');
+      out += `${i} 0 obj\n<<${dictBody}/Length ${obj.stream.length}>>\nstream\n${obj.stream}\nendstream\nendobj\n`;
+    }
+  }
+  const xrefStart = out.length;
+  out += `xref\n0 ${objects.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < objects.length; i++) {
+    out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<</Size ${objects.length}/Root 1 0 R>>\nstartxref\n${xrefStart}\n%%EOF`;
+  return Buffer.from(out, 'latin1');
+}
+
+/** 2x2 RGB 原始像素（图片 XObject 流内容，latin1 串） */
+const IMAGE_2X2_STREAM = String.fromCharCode(
+  0xff, 0x00, 0x00, 0x00, 0xff, 0x00,
+  0x00, 0x00, 0xff, 0xff, 0xff, 0xff
+);
+
+/** 图片型 PDF：每页只画一张图（无任何文字层）——「图片型 PDF 按漫画导入」的判定夹具 */
+function buildImageOnlyPdf(pageCount) {
+  const objects = [];
+  objects[1] = '<</Type/Catalog/Pages 2 0 R>>';
+  // obj 3 = 共享图片 XObject；其后每页两个对象（page + content）
+  objects[3] = {
+    dict: '<</Type/XObject/Subtype/Image/Width 2/Height 2/ColorSpace/DeviceRGB/BitsPerComponent 8>>',
+    stream: IMAGE_2X2_STREAM,
+  };
+  const kids = [];
+  for (let i = 0; i < pageCount; i++) {
+    const pageObj = 4 + i * 2;
+    const contentObj = pageObj + 1;
+    kids.push(`${pageObj} 0 R`);
+    objects[pageObj] = `<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</XObject<</Im1 3 0 R>>>>/Contents ${contentObj} 0 R>>`;
+    objects[contentObj] = { dict: '<<>>', stream: 'q 200 0 0 200 0 0 cm /Im1 Do Q' };
+  }
+  objects[2] = `<</Type/Pages/Kids[${kids.join(' ')}]/Count ${pageCount}>>`;
+  return buildPdfWithObjects(objects);
+}
+
+/** 单页 PDF：内容流由调用方给（文字层 / 纯矢量图形等判定夹具） */
+function buildSinglePagePdf(contentStream, resources = '<<>>') {
+  const objects = [];
+  objects[1] = '<</Type/Catalog/Pages 2 0 R>>';
+  objects[2] = '<</Type/Pages/Kids[4 0 R]/Count 1>>';
+  objects[3] = '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>';
+  objects[4] = `<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources${resources}/Contents 5 0 R>>`;
+  objects[5] = { dict: '<<>>', stream: contentStream };
+  return buildPdfWithObjects(objects);
+}
+
 // GBK 字节表（仅夹具所需字符；生成时自检）
 const GBK_TABLE = {
   第: [0xb5, 0xda], 一: [0xd2, 0xbb], 章: [0xd5, 0xc2], 二: [0xb6, 0xfe],
@@ -286,12 +351,44 @@ async function main() {
     mimetype: 'application/epub+zip',
     'OEBPS/content.opf': opf(true), 'OEBPS/ch1.xhtml': ch1,
   }));
+  // 图片型漫画 EPUB：spine 每页 XHTML 引用一张图（img 与内联 SVG image 两种写法），
+  // 目录含「第N话」章分组；声明漫画时按 spine 顺序抽页并识别章节
+  const comicOpf = `<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>漫画 EPUB 测试</dc:title></metadata>
+  <manifest>
+    <item id="p1" href="text/page1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p2" href="text/page2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p3" href="text/page3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="i1" href="images/第01话/001.png" media-type="image/png"/>
+    <item id="i2" href="images/第01话/002.png" media-type="image/png"/>
+    <item id="i3" href="images/第02话/003.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="p1"/><itemref idref="p2"/><itemref idref="p3"/></spine>
+</package>`;
+  await write('epub/image-comic.epub', await epubOf({
+    mimetype: 'application/epub+zip',
+    'META-INF/container.xml': containerXml,
+    'OEBPS/content.opf': comicOpf,
+    'OEBPS/text/page1.xhtml': '<html><body><img src="../images/%E7%AC%AC01%E8%AF%9D/001.png"/></body></html>',
+    'OEBPS/text/page2.xhtml': '<html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="../images/第01话/002.png"/></svg></body></html>',
+    'OEBPS/text/page3.xhtml': '<html><body><img src="../images/第02话/003.png"/></body></html>',
+    'OEBPS/images/第01话/001.png': PNG_1X1,
+    'OEBPS/images/第01话/002.png': PNG_1X1,
+    'OEBPS/images/第02话/003.png': PNG_1X1,
+  }));
 
   // ============ PDF ============
   write('pdf/minimal-1page.pdf', buildMinimalPdf(1));
   write('pdf/minimal-3pages.pdf', buildMinimalPdf(3));
   // 截断损坏：应解析失败而非挂起
   write('pdf/truncated-corrupt.pdf', buildMinimalPdf(2).subarray(0, 120));
+  // 图片型（无文字层 + 含图片）→ 按漫画导入
+  write('pdf/image-only-2pages.pdf', buildImageOnlyPdf(2));
+  // 有文字层（哪怕只有一行）→ 仍按 PDF 导入
+  write('pdf/text-1page.pdf', buildSinglePagePdf('BT /F1 24 Tf 20 100 Td (Hello) Tj ET', '<</Font<</F1 3 0 R>>>>'));
+  // 无文字也无图片（纯矢量图形）→ 不算图片型
+  write('pdf/vector-only-1page.pdf', buildSinglePagePdf('0 0 1 rg 10 10 100 100 re f'));
 
   // ============ 多文件合并（一话一文件，手动测试） ============
   await write('multi-archive/夜航 第01话.cbz', await zipOf({

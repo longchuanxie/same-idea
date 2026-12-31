@@ -160,6 +160,63 @@ describe('MarkdownReaderContent', () => {
     expect(container.querySelectorAll('img[src="blob:book-image-3"]')).toHaveLength(1)
   })
 
+  it('图片加载失败时同样广播 markdown-media-load，让分页按新高度重排', () => {
+    const onMediaSettled = vi.fn()
+    window.addEventListener('markdown-media-load', onMediaSettled)
+    try {
+      const { container } = renderMarkdown('![插图](https://example.com/a.png)')
+      const image = container.querySelector('img')
+      expect(image).not.toBeNull()
+
+      fireEvent.error(image!)
+
+      expect(onMediaSettled).toHaveBeenCalled()
+      expect(screen.getByText('图片加载失败：插图')).toBeInTheDocument()
+    } finally {
+      window.removeEventListener('markdown-media-load', onMediaSettled)
+    }
+  })
+
+  it('分页切片切在图片起点：图片只出现在后一页，前页不残留占位文本', () => {
+    // 含图块现在可按图片边界拆页（断点落在图片 span 起点）：
+    // 前一页只剩图前文字，后一页才渲染整张图，两页都不出现 [图片] 占位文本
+    const doc = parseMarkdownDocument('前段文字![插图](blob:book-image-9)后段文字')
+    const imageSpan = doc.spans.find((span) => span.type === 'image')
+    expect(imageSpan).toBeDefined()
+
+    const { container: before } = render(
+      <MarkdownReaderContent
+        document={doc}
+        startOffset={0}
+        endOffset={imageSpan!.start}
+        annotations={[]}
+        color="#222222"
+        firstLineIndent={false}
+        paginated
+        onAnnotationClick={vi.fn()}
+      />
+    )
+    const { container: after } = render(
+      <MarkdownReaderContent
+        document={doc}
+        startOffset={imageSpan!.start}
+        endOffset={doc.text.length}
+        annotations={[]}
+        color="#222222"
+        firstLineIndent={false}
+        paginated
+        onAnnotationClick={vi.fn()}
+      />
+    )
+
+    expect(before.querySelector('img')).toBeNull()
+    expect(before.textContent).toBe('前段文字')
+    expect(after.querySelectorAll('img')).toHaveLength(1)
+    // 后页文本 = 图注（alt）+ 图后文字；占位文本 [图片：…] 不出现
+    expect(after.textContent).toContain('后段文字')
+    expect(after.textContent).not.toContain('[图片')
+  })
+
   it('renders markdown tables with semantic table elements', () => {
     const { container } = renderMarkdown('| 名称 | 数量 |\n| :--- | ---: |\n| 苹果 | 2 |')
 

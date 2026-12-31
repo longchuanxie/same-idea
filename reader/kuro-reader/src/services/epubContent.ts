@@ -130,7 +130,23 @@ export function convertXhtmlToMarkdown(
   resolveImageHref: (src: string, alt: string) => string | null,
   options?: ConvertXhtmlOptions
 ): string {
-  const doc = new DOMParser().parseFromString(html, 'text/html');
+  return convertDocumentToMarkdown(
+    new DOMParser().parseFromString(html, 'text/html'),
+    resolveImageHref,
+    options
+  );
+}
+
+/**
+ * 同 convertXhtmlToMarkdown，但直接吃已解析好的 HTML 文档：
+ * 调用方手里已经有 Document（MOBI 快路径逐节 parseFromString 的产物）时，
+ * 免去「XMLSerializer 序列化 → 再 DOMParser 解析」这一趟往返。
+ */
+export function convertDocumentToMarkdown(
+  doc: Document,
+  resolveImageHref: (src: string, alt: string) => string | null,
+  options?: ConvertXhtmlOptions
+): string {
   doc.querySelectorAll('script, style, head, nav').forEach((el) => el.remove());
 
   const out: string[] = [];

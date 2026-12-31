@@ -10,7 +10,7 @@ import { getParserForFile } from '@/services/parsers'
 import { ComicArchiveParser } from '@/services/parsers/comicArchiveParser'
 import { EpubParser } from '@/services/parsers/epubParser'
 import { Fb2Parser } from '@/services/parsers/fb2Parser'
-import { loadPdfDocument } from '@/services/parsers/pdfParser'
+import { isImageOnlyPdf, loadPdfDocument, PdfParser } from '@/services/parsers/pdfParser'
 import { TextParser } from '@/services/parsers/textParser'
 import type { ParsedComicBook, ParsedTextBook } from '@/services/parsers/types'
 import { deriveMergedBookTitle, extractArchiveChapterInfo } from '@/utils/comicChapterSplit'
@@ -35,6 +35,24 @@ const FIXTURES = join(process.cwd(), 'test-fixtures')
 
 // jsdom 无 2D 画布：占位封面绘制（文本/EPUB 解析器）在此打桩
 beforeAll(() => {
+  // pdfjs 6 依赖 Map.prototype.getOrInsertComputed（V8 提案 API），Node 24 未实现，
+  // 算子列表与逐页渲染都会抛错——测试环境补齐（浏览器/WebView 侧由 pdfjs 自身要求，无需垫片）
+  const mapProto = Map.prototype as unknown as {
+    getOrInsertComputed?: (key: unknown, factory: (key: unknown) => unknown) => unknown;
+  };
+  if (typeof mapProto.getOrInsertComputed !== 'function') {
+    Object.defineProperty(Map.prototype, 'getOrInsertComputed', {
+      configurable: true,
+      writable: true,
+      value: function (this: Map<unknown, unknown>, key: unknown, factory: (key: unknown) => unknown) {
+        if (this.has(key)) return this.get(key);
+        const created = factory(key);
+        this.set(key, created);
+        return created;
+      },
+    });
+  }
+
   const gradientStub = { addColorStop: vi.fn() };
   const ctxStub = new Proxy({}, {
     get: (_target, prop: string) => {
@@ -42,6 +60,16 @@ beforeAll(() => {
         return () => gradientStub;
       }
       if (prop === 'measureText') return () => ({ width: 10 });
+      // pdfjs 渲染要读当前变换矩阵并就地求逆（CanvasGraphics），缺了直接抛错
+      if (prop === 'getTransform') {
+        return () => ({
+          a: 1, b: 0, c: 0, d: 1, e: 0, f: 0,
+          invertSelf() { return this; },
+          multiplySelf() { return this; },
+          translateSelf() { return this; },
+          scaleSelf() { return this; },
+        });
+      }
       return () => undefined;
     },
   });
@@ -286,6 +314,34 @@ describe('EPUB 边界', () => {
     expect(chapters).toHaveLength(1)
     expect(chapters[0].content).toContain('无法解析 EPUB 包结构')
   })
+
+  it('声明漫画：按 spine 顺序抽图片页（img + 内联 SVG image），并按目录识别章节', async () => {
+    const parsed = await epubParser.parse(fileAt('epub/image-comic.epub'), undefined, { declaredType: 'comic' })
+    expect(parsed.format).toBe('comic')
+    if (parsed.format !== 'comic') throw new Error('期望走漫画分支')
+    expect(parsed.title).toBe('漫画 EPUB 测试')
+    expect(parsed.imagePages).toHaveLength(3)
+    expect(parsed.imagePageNames).toEqual(['001.png', '002.png', '003.png'])
+    expect(parsed.coverBlob.size).toBeGreaterThan(0)
+    expect(parsed.pageRefs).toEqual([
+      { kind: 'image', index: 0 },
+      { kind: 'image', index: 1 },
+      { kind: 'image', index: 2 },
+    ])
+    expect(parsed.chapters).toHaveLength(2)
+    expect(parsed.chapters?.map((c) => c.imagePageNames)).toEqual([
+      ['001.png', '002.png'],
+      ['003.png'],
+    ])
+  })
+
+  it('声明漫画但 EPUB 无图片页：抛清晰错误；默认仍按文本解析', async () => {
+    await expect(
+      epubParser.parse(fileAt('epub/basic-ncx.epub'), undefined, { declaredType: 'comic' })
+    ).rejects.toThrow('未找到可作漫画页的图片')
+    const auto = await epubParser.parse(fileAt('epub/basic-ncx.epub'), undefined, { declaredType: 'auto' })
+    expect(auto.format).toBe('text')
+  })
 })
 
 describe('PDF 边界', () => {
@@ -301,6 +357,66 @@ describe('PDF 边界', () => {
 
   it('截断损坏 PDF：解析失败而非挂起', async () => {
     await expect(loadPdfDocument(readFileSync(join(FIXTURES, 'pdf/truncated-corrupt.pdf')))).rejects.toThrow()
+  })
+
+  it('图片型判定：无文字层且含图片 → true（按漫画导入）', async () => {
+    const doc = await loadPdfDocument(readFileSync(join(FIXTURES, 'pdf/image-only-2pages.pdf')))
+    // 夹具自证：确实没有任何文本项（避免判定被空内容流蒙混）
+    const content = await (await doc.getPage(1)).getTextContent()
+    expect(content.items).toHaveLength(0)
+    expect(await isImageOnlyPdf(doc)).toBe(true)
+  })
+
+  it('图片型判定：任一页有文字层 → false（仍按 PDF 导入）', async () => {
+    const doc = await loadPdfDocument(readFileSync(join(FIXTURES, 'pdf/text-1page.pdf')))
+    // 夹具自证：文字层真的能提出字符
+    const content = await (await doc.getPage(1)).getTextContent()
+    expect(content.items.map((item) => ('str' in item ? item.str : '')).join('')).toContain('Hello')
+    expect(await isImageOnlyPdf(doc)).toBe(false)
+  })
+
+  it.each(['pdf/minimal-1page.pdf', 'pdf/vector-only-1page.pdf'])(
+    '图片型判定：无文字也无图片（%s）→ false',
+    async (rel) => {
+      const doc = await loadPdfDocument(readFileSync(join(FIXTURES, rel)))
+      expect(await isImageOnlyPdf(doc)).toBe(false)
+    }
+  )
+
+  it('导入：图片型 PDF 产出 comic（不带 pdfFile），文字型 PDF 仍为 pdf', async () => {
+    const parser = new PdfParser()
+    const imageOnly = await parser.parse(fileAt('pdf/image-only-2pages.pdf'))
+    expect(imageOnly.format).toBe('comic')
+    if (imageOnly.format !== 'comic') throw new Error('期望走漫画分支')
+    expect('pdfFile' in imageOnly).toBe(false)
+    expect(imageOnly.imagePages).toHaveLength(2)
+    expect(imageOnly.pageRefs).toEqual([
+      { kind: 'image', index: 0 },
+      { kind: 'image', index: 1 },
+    ])
+
+    const withText = await parser.parse(fileAt('pdf/text-1page.pdf'))
+    expect(withText.format).toBe('pdf')
+    if (withText.format !== 'pdf') throw new Error('期望走 PDF 分支')
+    expect(withText.imagePages).toHaveLength(1)
+  })
+
+  it('用户声明优先于内容探测：图片型声明文本仍走 pdf，文字型声明漫画走 comic', async () => {
+    const parser = new PdfParser()
+
+    const forcedText = await parser.parse(fileAt('pdf/image-only-2pages.pdf'), undefined, { declaredType: 'text' })
+    expect(forcedText.format).toBe('pdf')
+    if (forcedText.format !== 'pdf') throw new Error('期望走 PDF 分支')
+    expect(forcedText.imagePages).toHaveLength(2)
+
+    const forcedComic = await parser.parse(fileAt('pdf/text-1page.pdf'), undefined, { declaredType: 'comic' })
+    expect(forcedComic.format).toBe('comic')
+    if (forcedComic.format !== 'comic') throw new Error('期望走漫画分支')
+    expect(forcedComic.imagePages).toHaveLength(1)
+    expect('pdfFile' in forcedComic).toBe(false)
+
+    const auto = await parser.parse(fileAt('pdf/image-only-2pages.pdf'), undefined, { declaredType: 'auto' })
+    expect(auto.format).toBe('comic')
   })
 })
 
